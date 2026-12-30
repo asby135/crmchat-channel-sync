@@ -1,0 +1,247 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { registerSettingsHandler, formatChannelSettings } from "./settings.js";
+import { ConfigStore } from "../config/store.js";
+import type { ChannelConfig, PropertyMapping } from "../config/types.js";
+import type { Property } from "../api/types.js";
+import { t } from "../i18n/index.js";
+import {
+  callbackUpdate,
+  createTestBot,
+  installFakeCrm,
+  textUpdate,
+} from "../test-support/bot-harness.js";
+
+// Regression tests for /settings (T2a): open the card, set and remove the
+// join/leave mapping, through the real handler and a fake CRMChat.
+//
+//   /settings -> channel list -> settings_channel -> card
+//     card -> set_mapping -> select_prop -> jv:N (join) -> lv:N (leave) -> saved
+//     card -> set_mapping -> select_prop (text) -> text (join) -> text (leave) -> saved
+//     card -> remove_mapping -> card without mapping
+
+const l = t("en");
+const CHANNEL_ID = -1001111111111;
+const OTHER_CHANNEL_ID = -1002222222222;
+
+const stage: Property = {
+  key: "custom.stage",
+  name: "Stage",
+  type: "single-select",
+  required: false,
+  options: [
+    { label: "Subscriber", value: "subscriber" },
+    { label: "Left", value: "left" },
+  ],
+};
+const note: Property = { key: "custom.note", name: "Note", type: "text", required: false };
+const phone: Property = { key: "phone", name: "Phone", type: "text", required: false };
+
+function channel(
+  channelId: number,
+  title: string,
+  workspaceId = "ws1",
+  propertyMapping?: PropertyMapping,
+): ChannelConfig {
+  return {
+    channelId,
+    channelTitle: title,
+    workspaceId,
+    accountId: "acc1",
+    accessHash: "hash",
+    apiKey: "sk_test",
+    propertyMapping,
+    addedAt: "2026-12-01T00:00:00.000Z",
+  };
+}
+
+const savedMapping: PropertyMapping = {
+  propertyKey: "custom.stage",
+  propertyName: "Stage",
+  joinValue: "subscriber",
+  joinLabel: "Subscriber",
+  leaveValue: "left",
+  leaveLabel: "Left",
+};
+
+// Module state in settings.ts (text input flow, callback cache) is keyed by
+// chat, so every test uses its own chat ID.
+let nextChat = 7000;
+
+function setup(opts: { session?: boolean; channels?: ChannelConfig[]; properties?: Property[] } = {}) {
+  const chat = { id: nextChat++, lang: "en" };
+  const config = new ConfigStore(join(tmpdir(), `settings-${process.pid}-${Math.random()}.json`));
+  if (opts.session !== false) {
+    config.setSession(chat.id, {
+      apiKey: "sk_test",
+      workspaceId: "ws1",
+      organizationId: "org1",
+      authenticatedAt: "2026-12-01T00:00:00.000Z",
+    });
+  }
+  for (const ch of opts.channels ?? [channel(CHANNEL_ID, "Coffee")]) {
+    config.setChannelConfig(ch.channelId, ch);
+  }
+  const crm = installFakeCrm({ properties: opts.properties ?? [stage, note, phone] });
+  const harness = createTestBot();
+  registerSettingsHandler(harness.bot, config);
+  const send = (update: Parameters<typeof harness.bot.handleUpdate>[0]) =>
+    harness.bot.handleUpdate(update);
+  const press = (data: string) => send(callbackUpdate(chat, data));
+  const type = (text: string) => send(textUpdate(chat, text));
+  return { ...harness, crm, config, chat, press, type };
+}
+
+describe("/settings (regression)", () => {
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("asks to connect first when there is no session", async () => {
+    const s = setup({ session: false });
+
+    await s.type("/settings");
+
+    expect(s.lastText()).toBe(l.settingsNeedConnect);
+  });
+
+  it("says so when the workspace has no channels", async () => {
+    const s = setup({ channels: [] });
+
+    await s.type("/settings");
+
+    expect(s.lastText()).toBe(l.settingsNoChannels);
+  });
+
+  it("lists only the channels of the session's workspace", async () => {
+    const s = setup({
+      channels: [channel(CHANNEL_ID, "Coffee"), channel(OTHER_CHANNEL_ID, "Tea", "ws_other")],
+    });
+
+    await s.type("/settings");
+
+    expect(s.lastText()).toBe(l.settingsChooseChannel);
+    expect(s.lastButtons()).toEqual([
+      { text: "Coffee", callback_data: `settings_channel:${CHANNEL_ID}`, hide: false },
+    ]);
+  });
+
+  it("opens the channel card with its mapping and buttons", async () => {
+    const s = setup({ channels: [channel(CHANNEL_ID, "Coffee", "ws1", savedMapping)] });
+    const ch = s.config.getChannelConfig(CHANNEL_ID)!;
+
+    await s.press(`settings_channel:${CHANNEL_ID}`);
+
+    expect(s.lastText()).toBe(formatChannelSettings(ch, l));
+    expect(s.lastText()).toContain("Stage");
+    expect(s.lastButtons().map((b) => b.callback_data)).toEqual([
+      `set_mapping:${CHANNEL_ID}`,
+      `remove_mapping:${CHANNEL_ID}`,
+      `main_menu:${CHANNEL_ID}`,
+      "settings_back",
+    ]);
+    expect(s.calls.some((c) => c.method === "answerCallbackQuery")).toBe(true);
+  });
+
+  it("reports a channel that no longer exists", async () => {
+    const s = setup();
+
+    await s.press("settings_channel:-1009999999999");
+
+    expect(s.lastText()).toBe(l.settingsChannelNotFound);
+  });
+
+  it("sets a single-select mapping: property, join value, leave value", async () => {
+    const s = setup();
+
+    await s.press(`set_mapping:${CHANNEL_ID}`);
+    expect(s.lastText()).toBe(l.settingsSelectProperty);
+    // Only custom single-select and text properties can be mapped.
+    expect(s.lastButtons().map((b) => b.text)).toEqual(["Stage", "Note", l.settingsBtnCancel]);
+
+    await s.press(s.button("Stage").callback_data!);
+    expect(s.lastText()).toBe(l.settingsJoinValuePrompt);
+
+    await s.press(s.button("Subscriber").callback_data!);
+    expect(s.lastText()).toBe(l.settingsLeaveValuePrompt);
+
+    await s.press(s.button("Left").callback_data!);
+    expect(s.lastText()).toBe(l.settingsMappingSaved("Stage", "Subscriber", "Left"));
+    expect(s.config.getChannelConfig(CHANNEL_ID)?.propertyMapping).toEqual(savedMapping);
+    expect(s.lastButtons()[0].callback_data).toBe(`sync_channel:${CHANNEL_ID}`);
+  });
+
+  it("sets a text mapping from two typed values", async () => {
+    const s = setup();
+
+    await s.press(`select_prop:${CHANNEL_ID}:custom.note`);
+    expect(s.lastText()).toBe(l.settingsJoinTextPrompt);
+
+    await s.type("in channel");
+    expect(s.lastText()).toBe(l.settingsLeaveTextPrompt);
+
+    await s.type("  gone  ");
+    expect(s.lastText()).toBe(l.settingsMappingSaved("Note", "in channel", "gone"));
+    expect(s.config.getChannelConfig(CHANNEL_ID)?.propertyMapping).toEqual({
+      propertyKey: "custom.note",
+      propertyName: "Note",
+      joinValue: "in channel",
+      joinLabel: "in channel",
+      leaveValue: "gone",
+      leaveLabel: "gone",
+    });
+  });
+
+  it("an expired join-value button asks to start again", async () => {
+    const s = setup();
+
+    await s.press("jv:999999");
+
+    const answer = s.calls.find((c) => c.method === "answerCallbackQuery");
+    expect(answer?.payload.text).toBe(l.settingsSessionExpiredCb);
+    expect(s.config.getChannelConfig(CHANNEL_ID)?.propertyMapping).toBeUndefined();
+  });
+
+  it("removes the mapping", async () => {
+    const s = setup({ channels: [channel(CHANNEL_ID, "Coffee", "ws1", savedMapping)] });
+
+    await s.press(`remove_mapping:${CHANNEL_ID}`);
+
+    expect(s.config.getChannelConfig(CHANNEL_ID)?.propertyMapping).toBeUndefined();
+    expect(s.lastText()).toContain(l.settingsPropertyNotSet);
+  });
+
+  it("keeps the card when properties cannot be loaded", async () => {
+    const s = setup();
+    s.crm.failWith("GET /workspaces/:ws/properties/contacts", 500);
+
+    await s.press(`set_mapping:${CHANNEL_ID}`);
+
+    expect(s.lastText()).toBe(l.settingsCouldNotLoadProps);
+    expect(s.lastButtons()[0].callback_data).toBe(`set_mapping:${CHANNEL_ID}`);
+  });
+
+  it("explains when no property can be mapped", async () => {
+    const s = setup({ properties: [phone] });
+
+    await s.press(`set_mapping:${CHANNEL_ID}`);
+
+    expect(s.lastText()).toBe(l.settingsNoConfigurableProps);
+  });
+
+  it("does not write the CRM while setting a mapping", async () => {
+    const s = setup();
+
+    await s.press(`set_mapping:${CHANNEL_ID}`);
+    await s.press(s.button("Stage").callback_data!);
+    await s.press(s.button("Subscriber").callback_data!);
+    await s.press(s.button("Left").callback_data!);
+
+    expect(s.crm.writes()).toEqual([]);
+  });
+});

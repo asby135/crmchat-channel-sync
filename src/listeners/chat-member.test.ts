@@ -1,8 +1,28 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { classifyChatMemberChange, createContactForUser } from "./chat-member.js";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  classifyChatMemberChange,
+  createContactForUser,
+  registerChatMemberListener,
+} from "./chat-member.js";
 import type { CrmChatClient } from "../api/client.js";
 import type { Property } from "../api/types.js";
 import { clearOwnerCache } from "../lib/resolve-owner.js";
+import { ConfigStore } from "../config/store.js";
+import type { ChannelConfig, PropertyMapping } from "../config/types.js";
+import {
+  chatMemberUpdate,
+  createTestBot,
+  installFakeCrm,
+  type FakeCrmOptions,
+} from "../test-support/bot-harness.js";
+
+// The handlers pause 100 ms between CRM calls; tests do not need to wait.
+vi.mock("../lib/rate-limiter.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/rate-limiter.js")>()),
+  sleep: () => Promise.resolve(),
+}));
 
 describe("classifyChatMemberChange", () => {
   // Join cases
@@ -111,5 +131,233 @@ describe("createContactForUser", () => {
     const [, input] = createContact.mock.calls[0];
     expect(input.ownerId).toBe("u_admin");
     expect(input.custom).toEqual({ stage: "lead" });
+  });
+});
+
+// ── Join and leave through the real listener (regression, T2a) ──────
+//
+//   chat_member update --> registerChatMemberListener --> handleJoin / handleLeave
+//                                                          --> fake CRMChat (fetch)
+//
+// These pin today's behaviour before the tracking module rewrites it.
+
+const CHANNEL_ID = -1001234567890;
+
+const mapping: PropertyMapping = {
+  propertyKey: "custom.stage",
+  propertyName: "Stage",
+  joinValue: "subscriber",
+  joinLabel: "Subscriber",
+  leaveValue: "left",
+  leaveLabel: "Left",
+};
+
+const stageProperty: Property = {
+  key: "custom.stage",
+  name: "Stage",
+  type: "single-select",
+  required: false,
+  options: [
+    { label: "Subscriber", value: "subscriber" },
+    { label: "Left", value: "left" },
+  ],
+};
+
+function channel(propertyMapping?: PropertyMapping): ChannelConfig {
+  return {
+    channelId: CHANNEL_ID,
+    channelTitle: "Coffee",
+    workspaceId: "ws1",
+    accountId: "acc1",
+    accessHash: "hash",
+    apiKey: "sk_test",
+    propertyMapping,
+    addedAt: "2026-12-01T00:00:00.000Z",
+  };
+}
+
+const ivan = { id: 555, first_name: "Ivan", last_name: "Petrov", username: "ivanp" };
+
+function setup(opts: { channel?: ChannelConfig | null; contacts?: FakeCrmOptions["contacts"] } = {}) {
+  const config = new ConfigStore(join(tmpdir(), `chat-member-${process.pid}-${Math.random()}.json`));
+  if (opts.channel !== null) config.setChannelConfig(CHANNEL_ID, opts.channel ?? channel(mapping));
+  const crm = installFakeCrm({ properties: [stageProperty], contacts: opts.contacts });
+  const harness = createTestBot();
+  registerChatMemberListener(harness.bot, config);
+  return { ...harness, crm, config };
+}
+
+const existingIvan = {
+  id: "c_ivan",
+  fullName: "Ivan Petrov",
+  workspaceId: "ws1",
+  ownerId: "u_admin",
+  telegram: { id: 555, username: "ivanp" },
+  custom: { stage: "lead" },
+};
+
+describe("chat_member join (handleJoin)", () => {
+  beforeEach(() => {
+    clearOwnerCache();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("creates a contact with the join value for a new person", async () => {
+    const { bot, crm } = setup();
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
+
+    expect(crm.writes()).toHaveLength(1);
+    const [create] = crm.writes();
+    expect(create.method).toBe("POST");
+    expect(create.path).toBe("/workspaces/ws1/contacts");
+    expect(create.body).toMatchObject({
+      fullName: "Ivan Petrov",
+      telegram: { id: 555, username: "ivanp" },
+      custom: { stage: "subscriber" },
+    });
+  });
+
+  it("creates a contact without custom fields when no mapping is set", async () => {
+    const { bot, crm } = setup({ channel: channel(undefined) });
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
+
+    const [create] = crm.writes();
+    expect(create.method).toBe("POST");
+    expect(create.body.custom).toBeUndefined();
+  });
+
+  it("updates an existing contact to the join value and creates nothing", async () => {
+    const { bot, crm } = setup({ contacts: [existingIvan] });
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "kicked", "member"));
+
+    expect(crm.writes()).toEqual([
+      {
+        method: "PATCH",
+        path: "/workspaces/ws1/contacts/c_ivan",
+        body: { custom: { stage: "subscriber" } },
+      },
+    ]);
+    expect(crm.state.contacts).toHaveLength(1);
+  });
+
+  it("leaves an existing contact untouched when no mapping is set", async () => {
+    const { bot, crm } = setup({ channel: channel(undefined), contacts: [existingIvan] });
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
+
+    expect(crm.writes()).toEqual([]);
+  });
+
+  it("looks the person up by Telegram ID in the channel's workspace", async () => {
+    const { bot, crm } = setup();
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
+
+    const lookup = new URL(`https://x${crm.requests[0].path}`);
+    expect(crm.requests[0].method).toBe("GET");
+    expect(lookup.pathname).toBe("/workspaces/ws1/contacts");
+    expect(lookup.searchParams.get("filter[telegram.id]")).toBe("555");
+  });
+
+  it("ignores channels the bot does not track", async () => {
+    const { bot, crm } = setup({ channel: null });
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
+
+    expect(crm.requests).toEqual([]);
+  });
+
+  it("ignores bots joining", async () => {
+    const { bot, crm } = setup();
+
+    await bot.handleUpdate(
+      chatMemberUpdate(CHANNEL_ID, { ...ivan, is_bot: true }, "left", "member"),
+    );
+
+    expect(crm.requests).toEqual([]);
+  });
+
+  it("ignores a promotion of a member to admin", async () => {
+    const { bot, crm } = setup({ contacts: [existingIvan] });
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "member", "administrator"));
+
+    expect(crm.requests).toEqual([]);
+  });
+
+  it("does not throw when the CRMChat key is rejected", async () => {
+    const { bot, crm } = setup();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    crm.failWith("GET /workspaces/:ws/contacts", 401);
+
+    await expect(
+      bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member")),
+    ).resolves.toBeUndefined();
+
+    expect(crm.writes()).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Auth error (401)"));
+  });
+});
+
+describe("chat_member leave (handleLeave)", () => {
+  beforeEach(() => {
+    clearOwnerCache();
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("updates an existing contact to the leave value", async () => {
+    const { bot, crm } = setup({ contacts: [existingIvan] });
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "member", "left"));
+
+    expect(crm.writes()).toEqual([
+      {
+        method: "PATCH",
+        path: "/workspaces/ws1/contacts/c_ivan",
+        body: { custom: { stage: "left" } },
+      },
+    ]);
+  });
+
+  it("creates an unknown person with the leave value", async () => {
+    const { bot, crm } = setup();
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "member", "kicked"));
+
+    const [create] = crm.writes();
+    expect(create.method).toBe("POST");
+    expect(create.body).toMatchObject({
+      fullName: "Ivan Petrov",
+      telegram: { id: 555 },
+      custom: { stage: "left" },
+    });
+  });
+
+  it("leaves an existing contact untouched when no mapping is set", async () => {
+    const { bot, crm } = setup({ channel: channel(undefined), contacts: [existingIvan] });
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "member", "left"));
+
+    expect(crm.writes()).toEqual([]);
+  });
+
+  it("an admin leaving counts as a leave", async () => {
+    const { bot, crm } = setup({ contacts: [existingIvan] });
+
+    await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "administrator", "left"));
+
+    expect(crm.writes()).toHaveLength(1);
+    expect(crm.writes()[0].body).toEqual({ custom: { stage: "left" } });
   });
 });

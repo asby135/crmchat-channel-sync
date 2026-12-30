@@ -159,6 +159,130 @@ describe("CrmChatClient", () => {
     });
   });
 
+  // Regression (T2a): paging stopped after 100 pages of 20, so contacts past
+  // 2,000 were never seen and bulk sync created them a second time.
+  describe("paging past 2,000 contacts", () => {
+    /**
+     * A contacts endpoint with `total` items that honours `limit` (default 20,
+     * at most 100, as in the CRMChat contract) and `startingAfter`.
+     */
+    function contactsServer(total: number) {
+      const contacts = Array.from({ length: total }, (_, i) => ({
+        id: `c${i + 1}`,
+        fullName: `Person ${i + 1}`,
+        workspaceId: "ws1",
+        ownerId: "u1",
+        telegram: { id: i + 1 },
+      }));
+      return (input: string) => {
+        const url = new URL(input);
+        const limit = Math.min(Number(url.searchParams.get("limit") ?? 20), 100);
+        const after = url.searchParams.get("startingAfter");
+        const start = after ? contacts.findIndex((c) => c.id === after) + 1 : 0;
+        const data = contacts.slice(start, start + limit);
+        const hasMore = start + limit < contacts.length;
+        return Promise.resolve(
+          jsonResponse({
+            data,
+            hasMore,
+            cursors: { next: hasMore ? data.at(-1)!.id : null, previous: null },
+          }),
+        );
+      };
+    }
+
+    it("asks for 100 contacts per page", async () => {
+      fetchSpy.mockImplementation(contactsServer(5));
+
+      await client.listContacts("ws1");
+
+      const url = new URL((fetchSpy.mock.calls[0] as [string])[0]);
+      expect(url.searchParams.get("limit")).toBe("100");
+    });
+
+    it("keeps the Telegram ID filter next to the page size", async () => {
+      fetchSpy.mockImplementation(contactsServer(5));
+
+      await client.listContacts("ws1", { filter: { "telegram.id": 3 } });
+
+      const url = new URL((fetchSpy.mock.calls[0] as [string])[0]);
+      expect(url.searchParams.get("filter[telegram.id]")).toBe("3");
+      expect(url.searchParams.get("limit")).toBe("100");
+    });
+
+    it("reads all 2,500 contacts", async () => {
+      fetchSpy.mockImplementation(contactsServer(2500));
+
+      const contacts = await client.listContacts("ws1");
+
+      expect(contacts).toHaveLength(2500);
+      expect(new Set(contacts.map((c) => c.id)).size).toBe(2500);
+      expect(fetchSpy).toHaveBeenCalledTimes(25);
+    });
+
+    it("has no page cap: 25,000 contacts are all read", async () => {
+      fetchSpy.mockImplementation(contactsServer(25_000));
+
+      const contacts = await client.listContacts("ws1");
+
+      expect(contacts).toHaveLength(25_000);
+    });
+
+    it("stops when the API returns the same page again", async () => {
+      const stuck = {
+        data: [{ id: "c1", fullName: "A", workspaceId: "ws1", ownerId: "u1" }],
+        hasMore: true,
+        cursors: { next: "c1", previous: null },
+      };
+      fetchSpy.mockImplementation(() => Promise.resolve(jsonResponse(stuck)));
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const contacts = await client.listContacts("ws1");
+
+      expect(contacts).toHaveLength(1);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it("stops on an empty page that still claims more", async () => {
+      const empty = { data: [], hasMore: true, cursors: { next: "c9", previous: null } };
+      fetchSpy.mockImplementation(() => Promise.resolve(jsonResponse(empty)));
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const contacts = await client.listContacts("ws1");
+
+      expect(contacts).toEqual([]);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("stops when the cursor does not move", async () => {
+      let n = 0;
+      fetchSpy.mockImplementation(() =>
+        Promise.resolve(
+          jsonResponse({
+            data: [{ id: `x${++n}`, fullName: "A", workspaceId: "ws1", ownerId: "u1" }],
+            hasMore: true,
+            cursors: { next: "same", previous: null },
+          }),
+        ),
+      );
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+
+      const contacts = await client.listContacts("ws1");
+
+      expect(contacts).toHaveLength(2);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it("other lists keep the API's default page size", async () => {
+      fetchSpy.mockResolvedValueOnce(jsonResponse(singlePage([])));
+
+      await client.listOrganizations();
+
+      const url = new URL((fetchSpy.mock.calls[0] as [string])[0]);
+      expect(url.searchParams.has("limit")).toBe(false);
+    });
+  });
+
   describe("updateContact (PATCH)", () => {
     it("uses application/merge-patch+json content-type", async () => {
       const contact = {

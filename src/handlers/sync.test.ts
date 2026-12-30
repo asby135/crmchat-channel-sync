@@ -367,4 +367,51 @@ describe("bulkSync", () => {
     const body = JSON.parse(mtprotoCall[1].body);
     expect(body.params.filter).toEqual({ _: "channelParticipantsSearch", q: "" });
   });
+
+  // Regression (T2a): contacts past 2,000 were missed by the dedup read, so a
+  // subscriber already in the CRM was created again.
+  it("finds a subscriber who is contact number 2,400 and does not create a duplicate", async () => {
+    const existing = Array.from({ length: 2500 }, (_, i) => makeContact(i + 1, `Person ${i + 1}`));
+    const participants = makeParticipantsResponse([
+      { id: 2400, firstName: "Late", username: "late" },
+      { id: 9999, firstName: "New", username: "newbie" },
+    ]);
+    const created: unknown[] = [];
+
+    fetchSpy.mockImplementation((input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      const method = init?.method ?? "GET";
+      if (url.pathname.endsWith("/properties/contacts")) {
+        return Promise.resolve(jsonResponse(singlePage([])));
+      }
+      if (url.pathname.endsWith("/contacts") && method === "GET") {
+        const limit = Math.min(Number(url.searchParams.get("limit") ?? 20), 100);
+        const after = url.searchParams.get("startingAfter");
+        const start = after ? existing.findIndex((c) => c.id === after) + 1 : 0;
+        const data = existing.slice(start, start + limit);
+        const hasMore = start + limit < existing.length;
+        return Promise.resolve(
+          jsonResponse({ data, hasMore, cursors: { next: hasMore ? data.at(-1)!.id : null, previous: null } }),
+        );
+      }
+      if (url.pathname.includes("/call/")) {
+        const body = JSON.parse(String(init?.body));
+        return Promise.resolve(
+          jsonResponse(body.params.offset === 0 ? participants : makeEmptyParticipantsResponse()),
+        );
+      }
+      if (url.pathname.endsWith("/contacts") && method === "POST") {
+        created.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(jsonResponse({ data: makeContact(9999, "New") }));
+      }
+      return Promise.resolve(jsonResponse({ message: `unexpected ${method} ${url.pathname}` }, 404));
+    });
+
+    const client = new CrmChatClient("sk_test");
+    const result = await bulkSync({ ...defaultOptions, client });
+
+    expect(result).toMatchObject({ created: 1, existing: 1, failed: 0, total: 2 });
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ telegram: { id: 9999 } });
+  });
 });

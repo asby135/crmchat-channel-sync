@@ -120,6 +120,9 @@ export function describeApiError(
 
 // ── Client ─────────────────────────────────────────────────────────────
 
+/** Largest page the CRMChat API accepts (`limit` is 1 to 100). */
+const CONTACTS_PAGE_SIZE = 100;
+
 export class CrmChatClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
@@ -166,7 +169,9 @@ export class CrmChatClient {
     workspaceId: string,
     options?: { filter?: Record<string, string | number> },
   ): Promise<Contact[]> {
-    const query = new URLSearchParams();
+    // 100 is the API's maximum page size (default 20). Bulk sync reads every
+    // contact of the workspace, so the bigger page means 5x fewer requests.
+    const query = new URLSearchParams({ limit: String(CONTACTS_PAGE_SIZE) });
     if (options?.filter) {
       for (const [k, v] of Object.entries(options.filter)) {
         query.set(`filter[${k}]`, String(v));
@@ -269,11 +274,19 @@ export class CrmChatClient {
     return (await res.json()) as T;
   }
 
+  /**
+   * Follow `cursors.next` until the API says there is no more.
+   *
+   * There is no page cap: a cap silently drops whatever lies beyond it (it
+   * used to stop at 100 pages of 20, so contacts past 2,000 were never seen).
+   * Instead it stops when paging cannot make progress:
+   *   - an empty page that still claims more,
+   *   - the same cursor as last time,
+   *   - a page that starts with the same item as the previous one.
+   */
   private async paginateAll<T>(basePath: string): Promise<T[]> {
     const all: T[] = [];
     let cursor: string | null = null;
-    let pages = 0;
-    const MAX_PAGES = 100;
     let prevFirstItem: string | null = null;
 
     do {
@@ -284,23 +297,28 @@ export class CrmChatClient {
 
       const page: PaginatedResponse<T> = await this.request<PaginatedResponse<T>>(path);
 
-      // Detect repeated pages: if this page starts with the same item as the previous page,
-      // the API is returning the same data regardless of cursor
-      const firstItem = page.data.length > 0 ? JSON.stringify(page.data[0]) : null;
-      if (firstItem && firstItem === prevFirstItem) {
+      if (page.data.length === 0) {
+        if (page.hasMore) {
+          console.warn(`[paginateAll] Empty page that claims more for ${basePath}, stopping at ${all.length} items`);
+        }
+        break;
+      }
+
+      const firstItem = JSON.stringify(page.data[0]);
+      if (firstItem === prevFirstItem) {
         console.warn(`[paginateAll] API returning duplicate page for ${basePath}, stopping at ${all.length} items`);
         break;
       }
       prevFirstItem = firstItem;
 
       all.push(...page.data);
-      cursor = page.hasMore ? (page.cursors.next ?? null) : null;
 
-      pages++;
-      if (pages >= MAX_PAGES) {
-        console.warn(`[paginateAll] Hit max pages (${MAX_PAGES}) for ${basePath}`);
+      const next: string | null = page.hasMore ? (page.cursors.next ?? null) : null;
+      if (next !== null && next === cursor) {
+        console.warn(`[paginateAll] Cursor did not move for ${basePath}, stopping at ${all.length} items`);
         break;
       }
+      cursor = next;
     } while (cursor);
 
     return all;
