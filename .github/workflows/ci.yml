@@ -7,6 +7,9 @@ on:
     branches: ["**"]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -16,28 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
-    # Not used by today's tests. The ad tracking module moves the config to
-    # Postgres (task T2b), and its tests run against a real database.
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: bot
-          POSTGRES_PASSWORD: bot
-          POSTGRES_DB: bot_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U bot -d bot_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-
-    env:
-      DATABASE_URL: postgres://bot:bot@localhost:5432/bot_test
-
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # Version comes from "packageManager" in package.json (pnpm@9.15.4).
       - uses: pnpm/action-setup@v4

@@ -57,3 +57,15 @@
 - **Effort:** L (human: ~2 weeks / CC: ~2 hours), plus a new CEO review
 - **Depends on:** Ad join attribution release 1 live; real requests from people without CRMChat
 - **Context:** Raised by the owner during the design review of `~/.gstack/projects/asby135-crmchat-channel-sync/ceo-plans/2026-12-25-ad-join-attribution.md`, 2026-12-30. CEO decision 0 chose "CRMChat module, not standalone SaaS". Revisit when several such requests arrive, not before.
+
+## P2: Bulk sync trusts a username over a Telegram ID
+- **What:** In the duplicate check of `bulkSync` (`src/handlers/sync.ts`), treat a subscriber as existing only when the Telegram ID matches, or when the username matches a contact that has no Telegram ID. A username match on a contact with a different Telegram ID is not the same person.
+- **Why:** Today a subscriber is skipped as "existing" if any contact has the same username, even when that contact's Telegram ID belongs to someone else. Usernames change hands on Telegram. The person never lands in the CRM and the sync reports it as existing.
+- **Effort:** S (human: ~2 hours / CC: ~10 min)
+- **Context:** Reproduced by the Codex review of branch `t2a-ci-regression-tests`, 2026-12-30: contact 2,001 had the same username and another Telegram ID, and the new subscriber was counted as existing. Reading all contacts (that branch) makes the case more likely, because contacts past 2,000 are now compared too. The shared contact function of the ad tracking plan (task T2d) compares usernames as well, so fix the rule there too.
+
+## P3: Read contacts page by page in bulk sync instead of keeping the whole list
+- **What:** Let `bulkSync` build its sets of Telegram IDs and usernames page by page (an async iterator or an `onPage` callback on `paginateAll`) instead of holding every full contact object.
+- **Why:** The duplicate check now reads the whole workspace. Full contacts with all custom fields are kept in memory only to take two fields from each. A workspace with 100,000 contacts can need 100 MB or more per running sync, in the one process that serves every customer.
+- **Effort:** S (human: ~3 hours / CC: ~15 min)
+- **Context:** Found by the performance and red team reviews of branch `t2a-ci-regression-tests`, 2026-12-30. Not urgent while customer workspaces are small; do it before the first very large customer or together with T2d.

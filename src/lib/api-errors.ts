@@ -1,4 +1,4 @@
-import { ApiAuthError, ApiError, RateLimitError } from "../api/client.js";
+import { ApiAuthError, ApiError, IncompletePaginationError, RateLimitError } from "../api/client.js";
 import type { t } from "../i18n/index.js";
 
 /**
@@ -20,6 +20,7 @@ export type BotError =
   | { kind: "apiKeyInvalid" }
   | { kind: "rateLimited"; seconds: number }
   | { kind: "ownerRequired" }
+  | { kind: "crmIncomplete" }
   | { kind: "unknown"; detail: string };
 
 /** Technical code kept alongside the explanation so support can still diagnose. */
@@ -36,6 +37,7 @@ export function classifyBotError(err: unknown): BotError {
   if (err instanceof RateLimitError) {
     return { kind: "rateLimited", seconds: err.retryAfter };
   }
+  if (err instanceof IncompletePaginationError) return { kind: "crmIncomplete" };
 
   const message = err instanceof Error ? err.message : String(err);
 
@@ -101,6 +103,8 @@ export function localizeBotError(err: unknown, l: ReturnType<typeof t>): string 
       return l.errRateLimited(classified.seconds);
     case "ownerRequired":
       return withCode(l.errOwnerRequired, err, l);
+    case "crmIncomplete":
+      return l.errCrmIncomplete;
     case "unknown":
       return `${classified.detail}\n\n${l.syncErrAdminNote}`;
   }

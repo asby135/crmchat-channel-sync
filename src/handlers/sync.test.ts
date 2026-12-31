@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { buildFullName, bulkSync, type SyncResult } from "./sync.js";
-import { CrmChatClient } from "../api/client.js";
+import { ApiError, CrmChatClient } from "../api/client.js";
+import { installFakeCrm, manyContacts } from "../test-support/bot-harness.js";
 
 // ── Mock sleep to speed up tests ──────────────────────────────────────
 
@@ -370,48 +371,60 @@ describe("bulkSync", () => {
 
   // Regression (T2a): contacts past 2,000 were missed by the dedup read, so a
   // subscriber already in the CRM was created again.
-  it("finds a subscriber who is contact number 2,400 and does not create a duplicate", async () => {
-    const existing = Array.from({ length: 2500 }, (_, i) => makeContact(i + 1, `Person ${i + 1}`));
-    const participants = makeParticipantsResponse([
-      { id: 2400, firstName: "Late", username: "late" },
-      { id: 9999, firstName: "New", username: "newbie" },
-    ]);
-    const created: unknown[] = [];
+  function participantsFor(users: Parameters<typeof makeParticipantsResponse>[0]) {
+    return (_method: string, params: Record<string, any>) =>
+      params.offset === 0 ? makeParticipantsResponse(users).result : makeEmptyParticipantsResponse().result;
+  }
 
-    fetchSpy.mockImplementation((input: string, init?: RequestInit) => {
-      const url = new URL(input);
-      const method = init?.method ?? "GET";
-      if (url.pathname.endsWith("/properties/contacts")) {
-        return Promise.resolve(jsonResponse(singlePage([])));
-      }
-      if (url.pathname.endsWith("/contacts") && method === "GET") {
-        const limit = Math.min(Number(url.searchParams.get("limit") ?? 20), 100);
-        const after = url.searchParams.get("startingAfter");
-        const start = after ? existing.findIndex((c) => c.id === after) + 1 : 0;
-        const data = existing.slice(start, start + limit);
-        const hasMore = start + limit < existing.length;
-        return Promise.resolve(
-          jsonResponse({ data, hasMore, cursors: { next: hasMore ? data.at(-1)!.id : null, previous: null } }),
-        );
-      }
-      if (url.pathname.includes("/call/")) {
-        const body = JSON.parse(String(init?.body));
-        return Promise.resolve(
-          jsonResponse(body.params.offset === 0 ? participants : makeEmptyParticipantsResponse()),
-        );
-      }
-      if (url.pathname.endsWith("/contacts") && method === "POST") {
-        created.push(JSON.parse(String(init?.body)));
-        return Promise.resolve(jsonResponse({ data: makeContact(9999, "New") }));
-      }
-      return Promise.resolve(jsonResponse({ message: `unexpected ${method} ${url.pathname}` }, 404));
+  it("finds a subscriber who is contact number 2,400 and does not create a duplicate", async () => {
+    const crm = installFakeCrm({
+      contacts: manyContacts(2500),
+      telegramCall: participantsFor([
+        { id: 2400, firstName: "Late", username: "late" },
+        { id: 9999, firstName: "New", username: "newbie" },
+      ]),
     });
 
     const client = new CrmChatClient("sk_test");
     const result = await bulkSync({ ...defaultOptions, client });
 
     expect(result).toMatchObject({ created: 1, existing: 1, failed: 0, total: 2 });
-    expect(created).toHaveLength(1);
-    expect(created[0]).toMatchObject({ telegram: { id: 9999 } });
+    const creates = crm.writes().filter((r) => r.method === "POST" && r.path === "/workspaces/ws1/contacts");
+    expect(creates).toHaveLength(1);
+    expect(creates[0].body).toMatchObject({ telegram: { id: 9999 } });
+  });
+
+  it("fails without creating anything when the contact list cannot be read to the end", async () => {
+    const crm = installFakeCrm({
+      contacts: manyContacts(300),
+      telegramCall: participantsFor([{ id: 9999, firstName: "New" }]),
+    });
+    crm.failWith("GET /workspaces/:ws/contacts", 503);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const client = new CrmChatClient("sk_test");
+    await expect(bulkSync({ ...defaultOptions, client })).rejects.toBeInstanceOf(ApiError);
+
+    expect(crm.writes()).toEqual([]);
+  });
+
+  it("Stop during the contact read ends the sync before any subscriber is read", async () => {
+    const stop = new AbortController();
+    const crm = installFakeCrm({
+      contacts: manyContacts(300),
+      telegramCall: participantsFor([{ id: 9999, firstName: "New" }]),
+    });
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: string, init?: RequestInit) => {
+      if (String(input).includes("/contacts")) stop.abort();
+      return realFetch(input, init);
+    });
+
+    const client = new CrmChatClient("sk_test");
+    const result = await bulkSync({ ...defaultOptions, client, signal: stop.signal });
+
+    expect(result).toEqual({ created: 0, existing: 0, private: 0, failed: 0, total: 0 });
+    expect(crm.requests.some((r) => r.path.includes("/call/"))).toBe(false);
+    expect(crm.writes()).toEqual([]);
   });
 });

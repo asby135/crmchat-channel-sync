@@ -1,17 +1,22 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { registerSettingsHandler, formatChannelSettings } from "./settings.js";
-import { ConfigStore } from "../config/store.js";
 import type { ChannelConfig, PropertyMapping } from "../config/types.js";
 import type { Property } from "../api/types.js";
 import { t } from "../i18n/index.js";
 import {
   callbackUpdate,
+  cleanupTempConfigs,
   createTestBot,
   installFakeCrm,
+  tempConfigStore,
   textUpdate,
 } from "../test-support/bot-harness.js";
+
+// List reads pause between pages and before retries; tests do not need to wait.
+vi.mock("../lib/rate-limiter.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/rate-limiter.js")>()),
+  sleep: () => Promise.resolve(),
+}));
 
 // Regression tests for /settings (T2a): open the card, set and remove the
 // join/leave mapping, through the real handler and a fake CRMChat.
@@ -71,7 +76,7 @@ let nextChat = 7000;
 
 function setup(opts: { session?: boolean; channels?: ChannelConfig[]; properties?: Property[] } = {}) {
   const chat = { id: nextChat++, lang: "en" };
-  const config = new ConfigStore(join(tmpdir(), `settings-${process.pid}-${Math.random()}.json`));
+  const config = tempConfigStore("settings");
   if (opts.session !== false) {
     config.setSession(chat.id, {
       apiKey: "sk_test",
@@ -97,9 +102,10 @@ describe("/settings (regression)", () => {
   beforeEach(() => {
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    await cleanupTempConfigs();
   });
 
   it("asks to connect first when there is no session", async () => {

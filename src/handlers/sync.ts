@@ -329,7 +329,17 @@ export async function bulkSync(options: {
 
   // 1. BATCH DEDUP: fetch all existing contacts, build Set of telegram IDs
   console.log(`[bulkSync] Fetching existing contacts for dedup...`);
-  const existingContacts = await client.listContacts(workspaceId);
+  let existingContacts: Awaited<ReturnType<CrmChatClient["listContacts"]>>;
+  try {
+    existingContacts = await client.listContacts(workspaceId, { signal });
+  } catch (err) {
+    // Stop pressed while reading: nothing was created yet, report a stopped sync.
+    if (signal?.aborted) {
+      console.log(`[bulkSync] Aborted by user while reading existing contacts`);
+      return result;
+    }
+    throw err;
+  }
   console.log(`[bulkSync] Found ${existingContacts.length} existing contacts`);
   const existingTelegramIds = new Set<number>();
   const existingUsernames = new Set<string>();
@@ -630,13 +640,17 @@ export function registerSyncHandler(bot: Telegraf, config: ConfigStore): void {
           onSearchProgress,
         });
 
-        // Update config with sync metadata
-        config.setChannelConfig(channelId, {
-          ...channelConfig,
-          lastSyncAt: new Date().toISOString(),
-          subscriberCount: result.total,
-        });
-        config.incrementStat("sync_completed");
+        // Stopped before any subscriber was read: keep the last known count.
+        const stoppedBeforeRead = abortController.signal.aborted && result.total === 0;
+        if (!stoppedBeforeRead) {
+          // Update config with sync metadata
+          config.setChannelConfig(channelId, {
+            ...channelConfig,
+            lastSyncAt: new Date().toISOString(),
+            subscriberCount: result.total,
+          });
+          config.incrementStat("sync_completed");
+        }
       } catch (err) {
         syncErr = err;
         console.error(`[sync] Error syncing channel ${channelId}:`, err);

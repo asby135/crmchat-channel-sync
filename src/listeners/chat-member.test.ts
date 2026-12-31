@@ -1,6 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   classifyChatMemberChange,
   createContactForUser,
@@ -9,12 +7,13 @@ import {
 import type { CrmChatClient } from "../api/client.js";
 import type { Property } from "../api/types.js";
 import { clearOwnerCache } from "../lib/resolve-owner.js";
-import { ConfigStore } from "../config/store.js";
 import type { ChannelConfig, PropertyMapping } from "../config/types.js";
 import {
   chatMemberUpdate,
+  cleanupTempConfigs,
   createTestBot,
   installFakeCrm,
+  tempConfigStore,
   type FakeCrmOptions,
 } from "../test-support/bot-harness.js";
 
@@ -179,7 +178,7 @@ function channel(propertyMapping?: PropertyMapping): ChannelConfig {
 const ivan = { id: 555, first_name: "Ivan", last_name: "Petrov", username: "ivanp" };
 
 function setup(opts: { channel?: ChannelConfig | null; contacts?: FakeCrmOptions["contacts"] } = {}) {
-  const config = new ConfigStore(join(tmpdir(), `chat-member-${process.pid}-${Math.random()}.json`));
+  const config = tempConfigStore("chat-member");
   if (opts.channel !== null) config.setChannelConfig(CHANNEL_ID, opts.channel ?? channel(mapping));
   const crm = installFakeCrm({ properties: [stageProperty], contacts: opts.contacts });
   const harness = createTestBot();
@@ -201,9 +200,10 @@ describe("chat_member join (handleJoin)", () => {
     clearOwnerCache();
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    await cleanupTempConfigs();
   });
 
   it("creates a contact with the join value for a new person", async () => {
@@ -304,6 +304,21 @@ describe("chat_member join (handleJoin)", () => {
     expect(crm.writes()).toEqual([]);
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("Auth error (401)"));
   });
+  it("does not throw when creating the contact fails, and logs it", async () => {
+    const { bot, crm } = setup();
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    crm.failWith("POST /workspaces/:ws/contacts", 500);
+
+    await expect(
+      bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member")),
+    ).resolves.toBeUndefined();
+
+    expect(crm.state.contacts).toEqual([]);
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining("Error processing joined for user 555"),
+      expect.anything(),
+    );
+  });
 });
 
 describe("chat_member leave (handleLeave)", () => {
@@ -311,9 +326,10 @@ describe("chat_member leave (handleLeave)", () => {
     clearOwnerCache();
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    await cleanupTempConfigs();
   });
 
   it("updates an existing contact to the leave value", async () => {

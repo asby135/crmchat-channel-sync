@@ -10,7 +10,11 @@
  * on the prototype rather than on `bot.telegram`.
  */
 import { vi } from "vitest";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Telegraf, Telegram } from "telegraf";
+import { ConfigStore } from "../config/store.js";
 import type { Update, UserFromGetMe } from "telegraf/types";
 import type { Contact, Property, Workspace, Organization, WorkspaceMember } from "../api/types.js";
 
@@ -169,6 +173,28 @@ export function chatMemberUpdate(
   } as Update;
 }
 
+// ── Temporary config store ───────────────────────────────────────────
+
+const tempStores: { store: ConfigStore; path: string }[] = [];
+
+/** A ConfigStore on its own file in the temp folder; remove it with cleanupTempConfigs. */
+export function tempConfigStore(prefix: string): ConfigStore {
+  const path = join(tmpdir(), `${prefix}-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
+  const store = new ConfigStore(path);
+  tempStores.push({ store, path });
+  return store;
+}
+
+/** Wait for pending saves, then delete every file tempConfigStore created. */
+export async function cleanupTempConfigs(): Promise<void> {
+  const stores = tempStores.splice(0);
+  for (const { store, path } of stores) {
+    await store.waitForSave();
+    await rm(path, { force: true });
+    await rm(`${path}.tmp`, { force: true });
+  }
+}
+
 // ── Fake CRMChat API ─────────────────────────────────────────────────
 
 export interface CrmRequest {
@@ -183,6 +209,8 @@ export interface FakeCrmOptions {
   members?: WorkspaceMember[];
   properties?: Property[];
   contacts?: Contact[];
+  /** Answers MTProto calls made through `/telegram-accounts/:id/call/:method`. */
+  telegramCall?: (method: string, params: Record<string, any>) => unknown;
 }
 
 function page<T>(data: T[]) {
@@ -194,6 +222,17 @@ function json(body: unknown, status = 200): Response {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+/** `count` contacts in one workspace, with Telegram IDs 1..count. */
+export function manyContacts(count: number, workspaceId = "ws1"): Contact[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `c${i + 1}`,
+    fullName: `Person ${i + 1}`,
+    workspaceId,
+    ownerId: "u_admin",
+    telegram: { id: i + 1, username: `user${i + 1}` },
+  }));
 }
 
 /**
@@ -208,7 +247,8 @@ export function installFakeCrm(options: FakeCrmOptions = {}) {
       options.members ??
       ([{ userId: "u_admin", role: "admin", user: { name: "Admin" } }] as WorkspaceMember[]),
     properties: options.properties ?? [],
-    contacts: [...(options.contacts ?? [])],
+    // Cloned so a PATCH in one test never changes a fixture another test reads.
+    contacts: structuredClone(options.contacts ?? []),
   };
   const requests: CrmRequest[] = [];
   /** The Authorization header of every request, in order. */
@@ -224,7 +264,10 @@ export function installFakeCrm(options: FakeCrmOptions = {}) {
     requests.push({ method, path: `${path}${url.search}`, body });
     authorizations.push(String((init?.headers as Record<string, string> | undefined)?.Authorization));
 
-    const route = `${method} ${path.replace(/\/workspaces\/[^/]+/, "/workspaces/:ws").replace(/\/contacts\/[^/]+$/, "/contacts/:id")}`;
+    const route = `${method} ${path
+      .replace(/\/workspaces\/[^/]+/, "/workspaces/:ws")
+      .replace(/\/contacts\/[^/]+$/, "/contacts/:id")
+      .replace(/\/telegram-accounts\/[^/]+\/call\/.+$/, "/telegram-accounts/:id/call/:method")}`;
     const failure = failures.get(route);
     if (failure) return json({ message: "fake failure" }, failure);
 
@@ -246,7 +289,18 @@ export function installFakeCrm(options: FakeCrmOptions = {}) {
             c.workspaceId === workspaceId &&
             (tgId === null || String(c.telegram?.id) === tgId),
         );
-        return json(page(found));
+        // Pages like the real API: `limit` 1 to 100 (default 20), cursor
+        // `startingAfter` = id of the last contact of the previous page.
+        const limit = Math.min(Number(url.searchParams.get("limit") ?? 20), 100);
+        const after = url.searchParams.get("startingAfter");
+        const start = after ? found.findIndex((c) => c.id === after) + 1 : 0;
+        const data = found.slice(start, start + limit);
+        const hasMore = start + limit < found.length;
+        return json({
+          data,
+          hasMore,
+          cursors: { next: hasMore ? data.at(-1)!.id : null, previous: null },
+        });
       }
       if (method === "POST" && rest === "contacts") {
         const contact: Contact = {
@@ -259,6 +313,10 @@ export function installFakeCrm(options: FakeCrmOptions = {}) {
         };
         state.contacts.push(contact);
         return json({ data: contact });
+      }
+      const call = rest.match(/^telegram-accounts\/[^/]+\/call\/(.+)$/);
+      if (method === "POST" && call && options.telegramCall) {
+        return json({ result: options.telegramCall(decodeURIComponent(call[1]), body.params) });
       }
       const patch = rest.match(/^contacts\/([^/]+)$/);
       if (method === "PATCH" && patch) {

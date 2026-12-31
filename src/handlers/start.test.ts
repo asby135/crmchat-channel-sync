@@ -1,6 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import {
   validateAndCreateSession,
   buildWorkspacePicker,
@@ -9,10 +7,18 @@ import {
 } from "./start.js";
 import {
   callbackUpdate,
+  cleanupTempConfigs,
   createTestBot,
   installFakeCrm,
+  tempConfigStore,
   textUpdate,
 } from "../test-support/bot-harness.js";
+
+// List reads pause between pages and before retries; tests do not need to wait.
+vi.mock("../lib/rate-limiter.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/rate-limiter.js")>()),
+  sleep: () => Promise.resolve(),
+}));
 import { ConfigStore } from "../config/store.js";
 import { t } from "../i18n/index.js";
 import type { Workspace } from "../api/types.js";
@@ -268,7 +274,7 @@ describe("/start (regression)", () => {
 
   function setup(crmOptions: Parameters<typeof installFakeCrm>[0] = twoOrgs) {
     const chat = { id: nextChat++, lang: "en" };
-    const store = new ConfigStore(join(tmpdir(), `start-${process.pid}-${Math.random()}.json`));
+    const store = tempConfigStore("start");
     const crm = installFakeCrm(crmOptions);
     const harness = createTestBot();
     registerStartHandler(harness.bot, store);
@@ -280,9 +286,10 @@ describe("/start (regression)", () => {
   beforeEach(() => {
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
-  afterEach(() => {
+  afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    await cleanupTempConfigs();
   });
 
   it("an sk_ payload shows every workspace of every organization, sorted", async () => {
@@ -334,6 +341,28 @@ describe("/start (regression)", () => {
     await s.type("/start sk_bad");
 
     expect(s.lastText()).toBe(en.invalidApiKey);
+    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+  });
+
+  it("picking a workspace while CRMChat is down saves nothing", async () => {
+    const s = setup();
+    await s.type("/start sk_live_key");
+    s.crm.failWith("GET /workspaces", 500);
+
+    await s.press("pick_ws:ws_a:org2");
+
+    expect(s.lastText()).toBe(en.apiUnreachable);
+    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+  });
+
+  it("picking a workspace that no longer exists saves nothing", async () => {
+    const s = setup();
+    await s.type("/start sk_live_key");
+    s.crm.state.workspaces = s.crm.state.workspaces.filter((w) => w.id !== "ws_a");
+
+    await s.press("pick_ws:ws_a:org2");
+
+    expect(s.lastText()).toBe(en.noWorkspaces);
     expect(s.store.getSession(s.chat.id)).toBeUndefined();
   });
 
