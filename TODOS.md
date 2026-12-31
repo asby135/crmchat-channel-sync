@@ -26,3 +26,46 @@
 - **Why:** The customer sees nothing at all — not a broken message, no message. It hits hardest on error paths, where the message is the only thing telling them what to fix.
 - **Effort:** S (human: ~2 hours / CC: ~15 min)
 - **Context:** Pre-existing, spotted while localizing error messages 2026-08-21. Fix is an `escapeHtml` helper applied to interpolated values at the i18n boundary, plus a test with a title containing `&` and `<`.
+
+## P2: Reject repeated contact creation in the CRM API
+- **What:** Let `POST` contact accept an `Idempotency-Key` header, the way notes already do in `apps/backend/src/api/routers/activities/create.ts`, or refuse a second contact with the same `telegram.id` in one workspace. Then send the key from the bot.
+- **Why:** CRMChat accepts two contacts with one Telegram ID. The bot serializes creation per person and waits after a timeout, which makes duplicates rare but not impossible: a timed-out request can still finish after the next search.
+- **Effort:** S (human: ~1 day / CC: ~10 min)
+- **Repo:** `CRMChat Main/crm` (not this one), then a small change here
+- **Depends on:** Shared contact function in this repo (task T2d of the ad join attribution plan)
+- **Context:** Found by the outside review of `~/.gstack/projects/asby135-crmchat-channel-sync/ceo-plans/2026-12-25-ad-join-attribution.md`, 2026-12-30. Existing duplicates must be handled before a uniqueness rule can be switched on. The header is the simpler start.
+
+## P3: Several bots for creating invite links
+- **What:** Let a channel have extra platform bots as admins and spread invite link creation over them.
+- **Why:** All customers share one bot and its hourly limit on creating links. When it is reached, visitors still get to the channel through the fallback link, but their joins are not matched to an ad.
+- **Effort:** M (human: ~3 days / CC: ~20 min)
+- **Depends on:** Ad join attribution release 1; the real limit measured in task T1
+- **Context:** Start when the alert at 70% of the limit fires. TG Tracker's docs state 1,200 links per hour per bot and describe extra bots for volume; we have not measured it. `chat_member` updates must still be handled once, not once per bot. The customer has to add each extra bot to the channel.
+
+## P3: Continue a bulk sync after a deploy
+- **What:** After a restart, pick up an interrupted `/sync` where it stopped instead of asking the customer to start again.
+- **Why:** A deploy during a large sync ends it. Starting again is safe but begins from zero, so owners of large channels may wait twice.
+- **Effort:** M (human: ~2 days / CC: ~15 min)
+- **Depends on:** `sync_runs` table (task T2b of the ad join attribution plan)
+- **Context:** Progress and the lease will already be in `sync_runs`. Missing: a stable position in the subscriber list. `src/handlers/sync.ts` collects it by paging and one-letter searches, so the finished letters or the collected IDs have to be stored.
+
+## P3: Ad join tracking without a CRMChat workspace
+- **What:** Decide whether to offer join tracking for Meta to channel owners who do not use CRMChat: own sign-up, billing and limits instead of a workspace and API key.
+- **Why:** Today the tracking is a CRMChat module, so someone without CRMChat cannot use it. Join tracking alone works without a CRM.
+- **Pros:** A larger market: any channel owner who buys ads.
+- **Cons:** Without CRM there are no sale events, so it competes with TG Tracker and others on price alone. Needs accounts, payments and limits outside CRMChat, and a data model not keyed by workspace.
+- **Effort:** L (human: ~2 weeks / CC: ~2 hours), plus a new CEO review
+- **Depends on:** Ad join attribution release 1 live; real requests from people without CRMChat
+- **Context:** Raised by the owner during the design review of `~/.gstack/projects/asby135-crmchat-channel-sync/ceo-plans/2026-12-25-ad-join-attribution.md`, 2026-12-30. CEO decision 0 chose "CRMChat module, not standalone SaaS". Revisit when several such requests arrive, not before.
+
+## P2: Bulk sync trusts a username over a Telegram ID
+- **What:** In the duplicate check of `bulkSync` (`src/handlers/sync.ts`), treat a subscriber as existing only when the Telegram ID matches, or when the username matches a contact that has no Telegram ID. A username match on a contact with a different Telegram ID is not the same person.
+- **Why:** Today a subscriber is skipped as "existing" if any contact has the same username, even when that contact's Telegram ID belongs to someone else. Usernames change hands on Telegram. The person never lands in the CRM and the sync reports it as existing.
+- **Effort:** S (human: ~2 hours / CC: ~10 min)
+- **Context:** Reproduced by the Codex review of branch `t2a-ci-regression-tests`, 2026-12-30: contact 2,001 had the same username and another Telegram ID, and the new subscriber was counted as existing. Reading all contacts (that branch) makes the case more likely, because contacts past 2,000 are now compared too. The shared contact function of the ad tracking plan (task T2d) compares usernames as well, so fix the rule there too.
+
+## P3: Read contacts page by page in bulk sync instead of keeping the whole list
+- **What:** Let `bulkSync` build its sets of Telegram IDs and usernames page by page (an async iterator or an `onPage` callback on `paginateAll`) instead of holding every full contact object.
+- **Why:** The duplicate check now reads the whole workspace. Full contacts with all custom fields are kept in memory only to take two fields from each. A workspace with 100,000 contacts can need 100 MB or more per running sync, in the one process that serves every customer.
+- **Effort:** S (human: ~3 hours / CC: ~15 min)
+- **Context:** Found by the performance and red team reviews of branch `t2a-ci-regression-tests`, 2026-12-30. Not urgent while customer workspaces are small; do it before the first very large customer or together with T2d.

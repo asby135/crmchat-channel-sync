@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ApiError, ApiAuthError, RateLimitError } from "../api/client.js";
+import { ApiError, ApiAuthError, IncompletePaginationError, RateLimitError } from "../api/client.js";
 import { t } from "../i18n/index.js";
 import { classifyBotError, localizeBotError, technicalCode } from "./api-errors.js";
 
@@ -12,6 +12,11 @@ function telegramError(code: string): ApiError {
 }
 
 describe("classifyBotError", () => {
+  it("recognises a contact list that could not be read to the end", () => {
+    const err = new IncompletePaginationError("/workspaces/:ws/contacts", "a cursor came back", 300);
+    expect(classifyBotError(err).kind).toBe("crmIncomplete");
+  });
+
   it("tells 'not in the channel' apart from 'not an admin'", () => {
     expect(classifyBotError(telegramError("CHANNEL_INVALID")).kind).toBe("channelNotVisible");
     expect(classifyBotError(telegramError("CHANNEL_PRIVATE")).kind).toBe("channelPrivate");
@@ -85,6 +90,13 @@ describe("technicalCode", () => {
 });
 
 describe("localizeBotError", () => {
+  it("says nothing was created when the contact list was cut short", () => {
+    const err = new IncompletePaginationError("/workspaces/:ws/contacts", "a cursor came back", 300);
+
+    expect(localizeBotError(err, en)).toBe(en.errCrmIncomplete);
+    expect(localizeBotError(err, ru)).toBe(ru.errCrmIncomplete);
+  });
+
   it("explains admin-required in English with a concrete next step", () => {
     const text = localizeBotError(telegramError("CHAT_ADMIN_REQUIRED"), en);
 

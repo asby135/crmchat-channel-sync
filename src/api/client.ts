@@ -10,6 +10,7 @@ import type {
   CreateContactInput,
   TelegramRawResponse,
 } from "./types.js";
+import { sleep } from "../lib/rate-limiter.js";
 
 // ── Error classes ──────────────────────────────────────────────────────
 
@@ -38,6 +39,21 @@ export class RateLimitError extends ApiError {
     super(`Rate limited – retry after ${retryAfter}s`, 429, body);
     this.name = "RateLimitError";
     this.retryAfter = retryAfter;
+  }
+}
+
+/**
+ * A list could not be read to the end. Callers that compare against the full
+ * list (bulk sync's duplicate check) must stop rather than use what they got.
+ */
+export class IncompletePaginationError extends Error {
+  constructor(
+    public readonly endpoint: string,
+    public readonly reason: string,
+    public readonly itemsRead: number,
+  ) {
+    super(`Could not read every page of ${endpoint}: ${reason} after ${itemsRead} items`);
+    this.name = "IncompletePaginationError";
   }
 }
 
@@ -120,6 +136,26 @@ export function describeApiError(
 
 // ── Client ─────────────────────────────────────────────────────────────
 
+/** Largest page the CRMChat API accepts (`limit` is 1 to 100). */
+const CONTACTS_PAGE_SIZE = 100;
+
+/**
+ * Pause between pages. CRMChat allows 300 requests a minute for all API keys
+ * of one user, and live joins share that budget, so a long read stays near 240.
+ */
+const PAGE_PAUSE_MS = 250;
+const MAX_RATE_LIMIT_RETRIES = 5;
+/** A longer Retry-After fails the read instead of holding it for minutes. */
+const MAX_RETRY_AFTER_S = 120;
+const MAX_TRANSIENT_RETRIES = 2;
+
+/** Read-only failures worth one more try: gateway errors, timeouts, dropped connections. */
+function isTransient(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status >= 500 && err.status <= 504;
+  if (err instanceof DOMException) return err.name === "TimeoutError";
+  return err instanceof TypeError; // fetch() rejects with TypeError when the network fails
+}
+
 export class CrmChatClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
@@ -164,9 +200,10 @@ export class CrmChatClient {
 
   async listContacts(
     workspaceId: string,
-    options?: { filter?: Record<string, string | number> },
+    options?: { filter?: Record<string, string | number>; signal?: AbortSignal },
   ): Promise<Contact[]> {
-    const query = new URLSearchParams();
+    // Bulk sync reads every contact of the workspace, so use the largest page.
+    const query = new URLSearchParams({ limit: String(CONTACTS_PAGE_SIZE) });
     if (options?.filter) {
       for (const [k, v] of Object.entries(options.filter)) {
         query.set(`filter[${k}]`, String(v));
@@ -174,7 +211,7 @@ export class CrmChatClient {
     }
     const qs = query.toString();
     const path = `/workspaces/${workspaceId}/contacts${qs ? `?${qs}` : ""}`;
-    return this.paginateAll<Contact>(path);
+    return this.paginateAll<Contact>(path, options?.signal);
   }
 
   async createContact(
@@ -235,6 +272,7 @@ export class CrmChatClient {
   private async request<T>(
     path: string,
     init?: { method?: string; headers?: Record<string, string>; body?: string },
+    signal?: AbortSignal,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
     const headers: Record<string, string> = {
@@ -247,7 +285,9 @@ export class CrmChatClient {
       method: init?.method,
       headers,
       body: init?.body,
-      signal: AbortSignal.timeout(30_000),
+      signal: signal
+        ? AbortSignal.any([AbortSignal.timeout(30_000), signal])
+        : AbortSignal.timeout(30_000),
     });
 
     if (!res.ok) {
@@ -269,41 +309,79 @@ export class CrmChatClient {
     return (await res.json()) as T;
   }
 
-  private async paginateAll<T>(basePath: string): Promise<T[]> {
+  /**
+   * Follow `cursors.next` until the API says there is no more.
+   *
+   * There is no page cap: a cap silently drops whatever lies beyond it (it
+   * used to stop at 100 pages of 20, so contacts past 2,000 were never seen).
+   * A read that cannot finish throws IncompletePaginationError instead of
+   * returning part of the list:
+   *   - a cursor that came back before (a stuck page or a cycle),
+   *   - "more" without a cursor.
+   * An empty page with a new cursor is followed.
+   */
+  private async paginateAll<T>(basePath: string, signal?: AbortSignal): Promise<T[]> {
     const all: T[] = [];
+    // Named without the query: a filter can carry a person's Telegram ID.
+    const endpoint = basePath.split("?")[0].replace(/\/workspaces\/[^/]+/, "/workspaces/:ws");
+    const seenCursors = new Set<string>();
     let cursor: string | null = null;
-    let pages = 0;
-    const MAX_PAGES = 100;
-    let prevFirstItem: string | null = null;
 
-    do {
+    for (;;) {
+      signal?.throwIfAborted();
       const sep = basePath.includes("?") ? "&" : "?";
       const path: string = cursor
         ? `${basePath}${sep}startingAfter=${encodeURIComponent(cursor)}`
         : basePath;
 
-      const page: PaginatedResponse<T> = await this.request<PaginatedResponse<T>>(path);
-
-      // Detect repeated pages: if this page starts with the same item as the previous page,
-      // the API is returning the same data regardless of cursor
-      const firstItem = page.data.length > 0 ? JSON.stringify(page.data[0]) : null;
-      if (firstItem && firstItem === prevFirstItem) {
-        console.warn(`[paginateAll] API returning duplicate page for ${basePath}, stopping at ${all.length} items`);
-        break;
-      }
-      prevFirstItem = firstItem;
-
+      const page = await this.requestPage<T>(path, endpoint, signal);
       all.push(...page.data);
-      cursor = page.hasMore ? (page.cursors.next ?? null) : null;
+      if (!page.hasMore) return all;
 
-      pages++;
-      if (pages >= MAX_PAGES) {
-        console.warn(`[paginateAll] Hit max pages (${MAX_PAGES}) for ${basePath}`);
-        break;
+      const next = page.cursors.next;
+      if (!next) {
+        throw new IncompletePaginationError(endpoint, "the API said there was more but gave no cursor", all.length);
       }
-    } while (cursor);
-
-    return all;
+      if (seenCursors.has(next)) {
+        throw new IncompletePaginationError(endpoint, "a cursor came back a second time", all.length);
+      }
+      seenCursors.add(next);
+      cursor = next;
+      await sleep(PAGE_PAUSE_MS, signal);
+    }
   }
 
+  /** One page, repeated on 429 (after Retry-After) and on transient failures. */
+  private async requestPage<T>(
+    path: string,
+    endpoint: string,
+    signal?: AbortSignal,
+  ): Promise<PaginatedResponse<T>> {
+    let rateLimited = 0;
+    let transient = 0;
+    for (;;) {
+      try {
+        return await this.request<PaginatedResponse<T>>(path, undefined, signal);
+      } catch (err) {
+        if (signal?.aborted) throw signal.reason;
+        if (
+          err instanceof RateLimitError &&
+          rateLimited < MAX_RATE_LIMIT_RETRIES &&
+          err.retryAfter <= MAX_RETRY_AFTER_S
+        ) {
+          rateLimited++;
+          console.warn(`[paginateAll] 429 on ${endpoint}, waiting ${err.retryAfter}s (retry ${rateLimited})`);
+          await sleep(err.retryAfter * 1000, signal);
+          continue;
+        }
+        if (isTransient(err) && transient < MAX_TRANSIENT_RETRIES) {
+          transient++;
+          console.warn(`[paginateAll] ${err instanceof Error ? err.name : "error"} on ${endpoint}, retry ${transient}`);
+          await sleep(1000 * 2 ** transient, signal);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
 }

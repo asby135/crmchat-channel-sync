@@ -85,6 +85,9 @@ export const en = {
   errOwnerRequired:
     "<b>Owner</b> is a required field on contacts in your CRMChat workspace, and the sync couldn't tell who to assign them to.\n\nAdd a member to the workspace, or make Owner optional.",
 
+  errCrmIncomplete:
+    "CRMChat stopped returning the contact list part way through. The sync stopped before creating any contact, so no duplicates were made.\n\nTry again in a few minutes.",
+
   errTechnicalCode: (code: string) => `<i>Technical detail: ${code}</i>`,
 
   syncForceButton: "🔄 Force re-sync",

@@ -1,5 +1,24 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { validateAndCreateSession, buildWorkspacePicker, WORKSPACE_PAGE_SIZE } from "./start.js";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import {
+  validateAndCreateSession,
+  buildWorkspacePicker,
+  registerStartHandler,
+  WORKSPACE_PAGE_SIZE,
+} from "./start.js";
+import {
+  callbackUpdate,
+  cleanupTempConfigs,
+  createTestBot,
+  installFakeCrm,
+  tempConfigStore,
+  textUpdate,
+} from "../test-support/bot-harness.js";
+
+// List reads pause between pages and before retries; tests do not need to wait.
+vi.mock("../lib/rate-limiter.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/rate-limiter.js")>()),
+  sleep: () => Promise.resolve(),
+}));
 import { ConfigStore } from "../config/store.js";
 import { t } from "../i18n/index.js";
 import type { Workspace } from "../api/types.js";
@@ -226,5 +245,198 @@ describe("buildWorkspacePicker", () => {
   it("mentions the workspace count only when paginated", () => {
     expect(buildWorkspacePicker(makeWorkspaces(3), 0, l).text).toBe(l.pickWorkspace);
     expect(buildWorkspacePicker(makeWorkspaces(150), 0, l).text).toContain("150");
+  });
+});
+
+// ── /start through the real handler (regression, T2a) ────────────────
+//
+//   /start sk_<key> --> validate key (organizations, workspaces) --> picker
+//   picker --> pick_ws:<ws>:<org> --> session saved --> "connected"
+//   /start without a key --> welcome, or the main menu when a session exists
+//
+// Pins today's behaviour before the ad tracking module adds the c_ payload.
+
+describe("/start (regression)", () => {
+  const en = t("en");
+  // Module state in start.ts (pending pickers) is keyed by chat.
+  let nextChat = 9000;
+
+  const twoOrgs = {
+    organizations: [
+      { id: "org1", name: "Acme" },
+      { id: "org2", name: "Beta" },
+    ],
+    workspaces: [
+      { id: "ws_b", name: "Sales", organizationId: "org1" },
+      { id: "ws_a", name: "Marketing", organizationId: "org2" },
+    ],
+  };
+
+  function setup(crmOptions: Parameters<typeof installFakeCrm>[0] = twoOrgs) {
+    const chat = { id: nextChat++, lang: "en" };
+    const store = tempConfigStore("start");
+    const crm = installFakeCrm(crmOptions);
+    const harness = createTestBot();
+    registerStartHandler(harness.bot, store);
+    const type = (text: string) => harness.bot.handleUpdate(textUpdate(chat, text));
+    const press = (data: string) => harness.bot.handleUpdate(callbackUpdate(chat, data));
+    return { ...harness, crm, store, chat, type, press };
+  }
+
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    await cleanupTempConfigs();
+  });
+
+  it("an sk_ payload shows every workspace of every organization, sorted", async () => {
+    const s = setup();
+
+    await s.type("/start sk_live_key");
+
+    expect(s.lastText()).toBe(en.pickWorkspace);
+    expect(s.lastButtons().map((b) => [b.text, b.callback_data])).toEqual([
+      ["Marketing", "pick_ws:ws_a:org2"],
+      ["Sales", "pick_ws:ws_b:org1"],
+    ]);
+    // Nothing is saved before the customer picks.
+    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+    // The key is sent to CRMChat as the bearer token, never echoed back.
+    expect(s.crm.authorizations[0]).toBe("Bearer sk_live_key");
+    expect(s.texts().join("\n")).not.toContain("sk_live_key");
+  });
+
+  it("picking a workspace saves the session and confirms", async () => {
+    const s = setup();
+    await s.type("/start sk_live_key");
+
+    await s.press("pick_ws:ws_a:org2");
+
+    expect(s.lastText()).toBe(en.connectedToWorkspace("Marketing"));
+    expect(s.store.getSession(s.chat.id)).toMatchObject({
+      apiKey: "sk_live_key",
+      workspaceId: "ws_a",
+      organizationId: "org2",
+    });
+    expect(s.store.rollupStats(1)).toMatchObject({ bot_started: 1, workspace_connected: 1 });
+  });
+
+  it("a key pasted as text starts the same picker", async () => {
+    const s = setup();
+
+    await s.type("sk_pasted_key");
+
+    expect(s.lastText()).toBe(en.pickWorkspace);
+    await s.press("pick_ws:ws_b:org1");
+    expect(s.store.getSession(s.chat.id)?.apiKey).toBe("sk_pasted_key");
+  });
+
+  it("a rejected key says so and saves nothing", async () => {
+    const s = setup();
+    s.crm.failWith("GET /organizations", 401);
+
+    await s.type("/start sk_bad");
+
+    expect(s.lastText()).toBe(en.invalidApiKey);
+    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+  });
+
+  it("picking a workspace while CRMChat is down saves nothing", async () => {
+    const s = setup();
+    await s.type("/start sk_live_key");
+    s.crm.failWith("GET /workspaces", 500);
+
+    await s.press("pick_ws:ws_a:org2");
+
+    expect(s.lastText()).toBe(en.apiUnreachable);
+    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+  });
+
+  it("picking a workspace that no longer exists saves nothing", async () => {
+    const s = setup();
+    await s.type("/start sk_live_key");
+    s.crm.state.workspaces = s.crm.state.workspaces.filter((w) => w.id !== "ws_a");
+
+    await s.press("pick_ws:ws_a:org2");
+
+    expect(s.lastText()).toBe(en.noWorkspaces);
+    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+  });
+
+  it("a picker button without a pending key asks to start again", async () => {
+    const s = setup();
+
+    await s.press("pick_ws:ws_a:org2");
+
+    expect(s.lastText()).toBe(en.settingsSessionExpired);
+    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+  });
+
+  it("pages through more than one page of workspaces", async () => {
+    const workspaces = Array.from({ length: WORKSPACE_PAGE_SIZE + 3 }, (_, i) => ({
+      id: `ws${String(i).padStart(2, "0")}`,
+      name: `Space ${String(i).padStart(2, "0")}`,
+      organizationId: "org1",
+    }));
+    const s = setup({ organizations: [{ id: "org1", name: "Acme" }], workspaces });
+    await s.type("/start sk_agency");
+    expect(s.lastButtons().filter((b) => b.callback_data?.startsWith("pick_ws:"))).toHaveLength(
+      WORKSPACE_PAGE_SIZE,
+    );
+
+    await s.press("ws_page:1");
+
+    const picks = s.lastButtons().filter((b) => b.callback_data?.startsWith("pick_ws:"));
+    expect(picks.map((b) => b.text)).toEqual(["Space 10", "Space 11", "Space 12"]);
+  });
+
+  it("without a key and without a session shows the welcome text", async () => {
+    const s = setup();
+
+    await s.type("/start");
+
+    expect(s.lastText()).toBe(en.welcome);
+  });
+
+  it("a payload that is not a key is treated like no payload", async () => {
+    const s = setup();
+
+    await s.type("/start c_abc123");
+
+    expect(s.lastText()).toBe(en.welcome);
+    expect(s.crm.requests).toEqual([]);
+  });
+
+  it("with a session and no channels shows the main menu for that workspace", async () => {
+    const s = setup();
+    s.store.setSession(s.chat.id, {
+      apiKey: "sk_live_key",
+      workspaceId: "ws_b",
+      organizationId: "org1",
+      authenticatedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    await s.type("/start");
+
+    expect(s.lastText()).toBe(en.mainMenuNoChannels("Sales"));
+    expect(s.lastButtons().map((b) => b.callback_data)).toEqual(["switch_workspace"]);
+  });
+
+  it("switching workspace forgets the session", async () => {
+    const s = setup();
+    s.store.setSession(s.chat.id, {
+      apiKey: "sk_live_key",
+      workspaceId: "ws_b",
+      organizationId: "org1",
+      authenticatedAt: "2026-12-01T00:00:00.000Z",
+    });
+
+    await s.press("switch_workspace");
+
+    expect(s.lastText()).toBe(en.switchWorkspaceMsg);
+    expect(s.store.getSession(s.chat.id)).toBeUndefined();
   });
 });
