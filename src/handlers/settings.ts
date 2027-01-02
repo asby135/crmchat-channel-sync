@@ -31,6 +31,8 @@ function lookupCallback(key: string): Record<string, string> | undefined {
 interface TextInputState {
   phase: "waiting_for_join_value" | "waiting_for_leave_value";
   channelId: number;
+  /** The connection the flow started on: the mapping is saved only to it. */
+  addedAt: string;
   propKey: string;
   propName: string;
   joinValue?: string; // set when moving to leave phase
@@ -115,14 +117,14 @@ export function registerSettingsHandler(
     const chatId = ctx.chat.id;
     const lang = ctx.from?.language_code;
     const l = t(lang);
-    const session = config.getSession(chatId);
+    const session = await config.getSession(chatId);
 
     if (!session) {
       await ctx.reply(l.settingsNeedConnect);
       return;
     }
 
-    const channels = config.getChannelsByWorkspace(session.workspaceId);
+    const channels = await config.getChannelsByWorkspace(session.workspaceId);
     if (channels.length === 0) {
       // The step where a stalled setup surfaces: workspace connected, no channel saved.
       console.log(
@@ -151,7 +153,7 @@ export function registerSettingsHandler(
     const l = t(lang);
     await ctx.answerCbQuery();
 
-    const ch = config.getChannelConfig(channelId);
+    const ch = await config.getChannelConfig(channelId);
     if (!ch) {
       await ctx.editMessageText(l.settingsChannelNotFound);
       return;
@@ -172,12 +174,12 @@ export function registerSettingsHandler(
     await ctx.answerCbQuery();
     if (!chatId) return;
 
-    const session = config.getSession(chatId);
+    const session = await config.getSession(chatId);
     if (!session) {
       await ctx.editMessageText(l.settingsSessionExpired);
       return;
     }
-    const ch = config.getChannelConfig(channelId);
+    const ch = await config.getChannelConfig(channelId);
     if (!ch) {
       await ctx.editMessageText(l.settingsChannelNotFound);
       return;
@@ -206,13 +208,13 @@ export function registerSettingsHandler(
     const l = t(lang);
     await ctx.answerCbQuery();
 
-    const session = config.getSession(chatId);
+    const session = await config.getSession(chatId);
     if (!session) {
       await ctx.editMessageText(l.settingsSessionExpired);
       return;
     }
 
-    const channels = config.getChannelsByWorkspace(session.workspaceId);
+    const channels = await config.getChannelsByWorkspace(session.workspaceId);
     if (channels.length === 0) {
       await ctx.editMessageText(l.settingsNoChannelsConfigured);
       return;
@@ -237,14 +239,20 @@ export function registerSettingsHandler(
     const l = t(lang);
     await ctx.answerCbQuery();
 
-    const ch = config.getChannelConfig(channelId);
+    const ch = await config.getChannelConfig(channelId);
     if (!ch) {
       await ctx.editMessageText(l.settingsChannelNotFound);
       return;
     }
 
-    const updated: ChannelConfig = { ...ch, propertyMapping: undefined };
-    config.setChannelConfig(channelId, updated);
+    // Show what is stored after the write, not the copy read before it.
+    const updated = (await config.updateChannelConfig(channelId, ch.addedAt, { propertyMapping: undefined }))
+      ? await config.getChannelConfig(channelId)
+      : undefined;
+    if (!updated || updated.addedAt !== ch.addedAt) {
+      await ctx.editMessageText(l.settingsChannelNotFound);
+      return;
+    }
 
     await ctx.editMessageText(formatChannelSettings(updated, l), {
       ...channelSettingsKeyboard(channelId, l),
@@ -258,7 +266,7 @@ export function registerSettingsHandler(
     const l = t(lang);
     await ctx.answerCbQuery();
 
-    const ch = config.getChannelConfig(channelId);
+    const ch = await config.getChannelConfig(channelId);
     if (!ch) {
       await ctx.editMessageText(l.settingsChannelNotFound);
       return;
@@ -309,7 +317,7 @@ export function registerSettingsHandler(
     const l = t(lang);
     await ctx.answerCbQuery();
 
-    const ch = config.getChannelConfig(channelId);
+    const ch = await config.getChannelConfig(channelId);
     if (!ch) {
       await ctx.editMessageText(l.settingsChannelNotFound);
       return;
@@ -339,6 +347,7 @@ export function registerSettingsHandler(
       const buttons = prop.options.map((opt) => {
         const cbKey = storeCallback("jv", {
           channelId: String(channelId),
+          addedAt: ch.addedAt,
           propKey,
           propName: prop.name,
           value: opt.value,
@@ -362,6 +371,7 @@ export function registerSettingsHandler(
       textInputStates.set(chatId, {
         phase: "waiting_for_join_value",
         channelId,
+        addedAt: ch.addedAt,
         propKey,
         propName: prop.name,
       });
@@ -387,8 +397,8 @@ export function registerSettingsHandler(
     const joinLabel = data.label;
     await ctx.answerCbQuery();
 
-    const ch = config.getChannelConfig(channelId);
-    if (!ch) {
+    const ch = await config.getChannelConfig(channelId);
+    if (!ch || ch.addedAt !== data.addedAt) {
       await ctx.editMessageText(l.settingsChannelNotFound);
       return;
     }
@@ -415,6 +425,7 @@ export function registerSettingsHandler(
     const buttons = prop.options.map((opt) => {
       const cbKey = storeCallback("lv", {
         channelId: String(channelId),
+        addedAt: data.addedAt,
         propKey,
         propName: propName ?? prop.name,
         joinValue,
@@ -453,12 +464,6 @@ export function registerSettingsHandler(
     const leaveLabel = data.leaveLabel ?? leaveValue;
     await ctx.answerCbQuery();
 
-    const ch = config.getChannelConfig(channelId);
-    if (!ch) {
-      await ctx.editMessageText(l.settingsChannelNotFound);
-      return;
-    }
-
     const mapping: PropertyMapping = {
       propertyKey: propKey,
       propertyName: propName,
@@ -468,7 +473,10 @@ export function registerSettingsHandler(
       leaveLabel,
     };
 
-    config.setChannelConfig(channelId, { ...ch, propertyMapping: mapping });
+    if (!(await config.updateChannelConfig(channelId, data.addedAt, { propertyMapping: mapping }))) {
+      await ctx.editMessageText(l.settingsChannelNotFound);
+      return;
+    }
 
     await ctx.editMessageText(
       l.settingsMappingSaved(propName, joinLabel, leaveLabel),
@@ -496,13 +504,9 @@ export function registerSettingsHandler(
 
       await ctx.reply(l.settingsLeaveTextPrompt);
     } else if (state.phase === "waiting_for_leave_value") {
-      // Save the mapping
-      const ch = config.getChannelConfig(state.channelId);
-      if (!ch) {
-        textInputStates.delete(chatId);
-        await ctx.reply(l.settingsChannelNotFound);
-        return;
-      }
+      // Take the input before the first await: Telegraf handles one batch of
+      // updates concurrently, and a second message must not become the value.
+      textInputStates.delete(chatId);
 
       const mapping: PropertyMapping = {
         propertyKey: state.propKey,
@@ -513,12 +517,10 @@ export function registerSettingsHandler(
         leaveLabel: text,
       };
 
-      config.setChannelConfig(state.channelId, {
-        ...ch,
-        propertyMapping: mapping,
-      });
-
-      textInputStates.delete(chatId);
+      if (!(await config.updateChannelConfig(state.channelId, state.addedAt, { propertyMapping: mapping }))) {
+        await ctx.reply(l.settingsChannelNotFound);
+        return;
+      }
 
       await ctx.reply(
         l.settingsMappingSaved(state.propName, state.joinValue!, text),

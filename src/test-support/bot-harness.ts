@@ -210,7 +210,7 @@ export interface FakeCrmOptions {
   properties?: Property[];
   contacts?: Contact[];
   /** Answers MTProto calls made through `/telegram-accounts/:id/call/:method`. */
-  telegramCall?: (method: string, params: Record<string, any>) => unknown;
+  telegramCall?: (method: string, params: Record<string, any>) => unknown | Promise<unknown>;
 }
 
 function page<T>(data: T[]) {
@@ -316,7 +316,7 @@ export function installFakeCrm(options: FakeCrmOptions = {}) {
       }
       const call = rest.match(/^telegram-accounts\/[^/]+\/call\/(.+)$/);
       if (method === "POST" && call && options.telegramCall) {
-        return json({ result: options.telegramCall(decodeURIComponent(call[1]), body.params) });
+        return json({ result: await options.telegramCall(decodeURIComponent(call[1]), body.params) });
       }
       const patch = rest.match(/^contacts\/([^/]+)$/);
       if (method === "PATCH" && patch) {

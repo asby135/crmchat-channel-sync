@@ -72,8 +72,8 @@ export function registerAdminHandler(bot: Telegraf, config: ConfigStore): void {
     // Silently ignore non-admins so we don't leak the command's existence.
     if (!userId || !adminIds.has(userId)) return;
 
-    const week = config.rollupStats(7);
-    const month = config.rollupStats(30);
+    const week = await config.rollupStats(7);
+    const month = await config.rollupStats(30);
     await ctx.reply(formatAdminStats(week, month));
   });
 }

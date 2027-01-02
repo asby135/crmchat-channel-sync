@@ -97,20 +97,20 @@ export async function validateApiKey(
 }
 
 /** Create session for a specific workspace (used after picker or single-workspace auto-select) */
-export function createSession(
+export async function createSession(
   config: ConfigStore,
   chatId: number,
   apiKey: string,
   workspace: Workspace,
   organizationId: string,
-): void {
-  config.setSession(chatId, {
+): Promise<void> {
+  await config.setSession(chatId, {
     apiKey,
     workspaceId: workspace.id,
     organizationId,
     authenticatedAt: new Date().toISOString(),
   });
-  config.incrementStat("workspace_connected");
+  await config.incrementStat("workspace_connected");
   console.log("[start] Session created for workspace:", workspace.name);
 }
 
@@ -124,7 +124,7 @@ export async function validateAndCreateSession(
   if ("error" in result) return result;
 
   const workspace = result.workspaces[0];
-  createSession(config, chatId, apiKey, workspace, workspace.organizationId);
+  await createSession(config, chatId, apiKey, workspace, workspace.organizationId);
   return { workspaceName: workspace.name };
 }
 
@@ -164,7 +164,7 @@ async function renderMainMenu(
     // keep fallback
   }
 
-  const channels = config.getChannelsByWorkspace(session.workspaceId);
+  const channels = await config.getChannelsByWorkspace(session.workspaceId);
   const switchRow = [Markup.button.callback(l.switchWorkspaceBtn, "switch_workspace")];
 
   if (channels.length === 0) {
@@ -222,7 +222,7 @@ export function registerStartHandler(bot: Telegraf, config: ConfigStore): void {
     const payload = ctx.startPayload?.trim();
     const lang = ctx.from?.language_code;
     const l = t(lang);
-    config.incrementStat("bot_started");
+    await config.incrementStat("bot_started");
 
     // Flow A: deep link with API key
     if (payload && payload.startsWith("sk_")) {
@@ -231,7 +231,7 @@ export function registerStartHandler(bot: Telegraf, config: ConfigStore): void {
     }
 
     // Flow B: no deep link
-    const session = config.getSession(chatId);
+    const session = await config.getSession(chatId);
     if (session) {
       await renderMainMenu(config, session, lang, (text, extra) =>
         ctx.reply(text, extra),
@@ -251,7 +251,7 @@ export function registerStartHandler(bot: Telegraf, config: ConfigStore): void {
     await ctx.answerCbQuery();
     if (!chatId) return;
 
-    const session = config.getSession(chatId);
+    const session = await config.getSession(chatId);
     if (!session) {
       await ctx.editMessageText(l.settingsSessionExpired);
       return;
@@ -303,19 +303,22 @@ export function registerStartHandler(bot: Telegraf, config: ConfigStore): void {
     pendingPickers.delete(chatId);
 
     // Fetch workspace name
+    let ws: Workspace | undefined;
     try {
       const client = new CrmChatClient(apiKey);
       const workspaces = await client.listWorkspaces(organizationId);
-      const ws = workspaces.find((w) => w.id === workspaceId);
-      if (!ws) {
-        await ctx.editMessageText(l.noWorkspaces);
-        return;
-      }
-      createSession(config, chatId, apiKey, ws, organizationId);
-      await ctx.editMessageText(l.connectedToWorkspace(ws.name));
+      ws = workspaces.find((w) => w.id === workspaceId);
     } catch {
       await ctx.editMessageText(l.apiUnreachable);
+      return;
     }
+    if (!ws) {
+      await ctx.editMessageText(l.noWorkspaces);
+      return;
+    }
+    // Outside the try: a failed save is not "API unreachable", it goes to bot.catch.
+    await createSession(config, chatId, apiKey, ws, organizationId);
+    await ctx.editMessageText(l.connectedToWorkspace(ws.name));
   });
 
   // Switch workspace callback
@@ -326,7 +329,7 @@ export function registerStartHandler(bot: Telegraf, config: ConfigStore): void {
     const l = t(lang);
 
     await ctx.answerCbQuery();
-    config.removeSession(chatId);
+    await config.removeSession(chatId);
     await ctx.editMessageText(l.switchWorkspaceMsg);
   });
 

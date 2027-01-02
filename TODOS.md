@@ -82,3 +82,33 @@
 - **Why:** Today they live only in the Railway dashboard. A re-created service or a new environment silently loses the pre-deploy migration, and the bot would start on a schema it does not know.
 - **Effort:** S (human: ~1 hour / CC: ~10 min)
 - **Context:** From the review of branch `t2b-1-db-foundation`, 2027-01-02. Deferred because a config file overrides the dashboard's build and start settings, which are not visible from the repo: copy them from Railway first. Until then the startup check planned in T2b-2 (schema matches the code, else exit) is the guard.
+
+## P1: Check that a channel button belongs to the person who taps it
+- **What:** `settings_channel`, `remove_mapping`, `set_mapping`, `select_prop`, `sync_channel`, `force_sync_channel` and `stop_sync` take a channel ID from the button and never check that it belongs to the workspace of the tapper's session. `sync_channel` needs no session at all. Check `ch.workspaceId === session.workspaceId` in each and answer "channel not found" otherwise, with one test per button.
+- **Why:** After a workspace switch, an old menu changes or syncs a channel of the other workspace. `set_mapping` also lists the CRM properties of the channel's workspace with its stored key. Whether Telegram accepts callback data that matches no button is not confirmed; if it does, anyone who knows a channel ID can do this.
+- **Effort:** S (human: ~3 hours / CC: ~20 min)
+- **Context:** Pre-existing, found in the T2b-2a review 2027-01-02 by Codex and Claude. "Sync now" got this check in T2b-2a; the other buttons did not, to keep 2a to the async store.
+
+## P2: One my_chat_member update per channel at a time
+- **What:** Adding the bot awaits two CRM requests and then writes the whole channel. A removal handled meanwhile is undone, and two overlapping additions overwrite each other. Serialize my_chat_member handling per channel, or drop a pending addition when a newer update for the channel arrives.
+- **Why:** The bot ends up tracking a channel it was removed from.
+- **Effort:** S (human: ~3 hours / CC: ~20 min)
+- **Context:** Pre-existing, T2b-2a review 2027-01-02. Fits T2b-2c, where setup state moves into the database.
+
+## P2: A config file that cannot be read must not be replaced by an empty one
+- **What:** `ConfigStore.load()` starts from an empty config on any error (permissions, I/O, a truncated file), and the first write then overwrites the real file. It also does not check the file's shape. Rethrow everything except a missing file, copy a corrupt file aside, validate the shape.
+- **Why:** All sessions and channels would be lost. In T2b-2b this file is the import source for Postgres, so an empty read would import nothing and mark the import done.
+- **Effort:** S (human: ~2 hours / CC: ~15 min)
+- **Context:** Pre-existing, T2b-2a review 2027-01-02. Handle inside the T2b-2b import.
+
+## P2: "Sync now" ignores the channel's mapping
+- **What:** `sync_now` in `my-chat-member.ts` calls `bulkSync` without `propertyMapping`, while `/sync` passes it. Subscribers synced from the button after adding the bot do not get the stage set by the default mapping.
+- **Why:** The first sync, the one most customers run, skips the property the mapping is for.
+- **Effort:** S (human: ~1 hour / CC: ~10 min)
+- **Context:** Pre-existing, noticed in the T2b-2a review 2027-01-02. Check first whether leaving the mapping out was on purpose.
+
+## P3: A join and a leave of the same person handled at once
+- **What:** Telegraf handles one batch of updates concurrently. A join and a leave of the same user in `chat-member.ts` can both look the contact up and then both create or update it: a duplicate contact or the wrong final stage.
+- **Why:** Rare (needs both updates in one batch), but the result is wrong data in the CRM.
+- **Effort:** S (human: ~2 hours / CC: ~15 min)
+- **Context:** Pre-existing, T2b-2a review 2027-01-02. A per-user queue in the listener is enough.

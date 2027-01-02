@@ -1,7 +1,7 @@
 import { Markup, type Telegraf } from "telegraf";
 import type { ConfigStore } from "../config/store.js";
 import { CrmChatClient } from "../api/client.js";
-import { bulkSync, claimSync, releaseSync, type SearchProgress } from "../handlers/sync.js";
+import { bulkSync, claimSync, releaseSync, stopSync, type SearchProgress } from "../handlers/sync.js";
 import { localizeBotError } from "../lib/api-errors.js";
 import { formatChannelSettings, channelSettingsKeyboard } from "../handlers/settings.js";
 import { findDefaultStageMapping } from "../lib/default-mapping.js";
@@ -98,7 +98,7 @@ export function registerMyChatMemberListener(
         return;
       }
 
-      const session = config.getSession(from.id);
+      const session = await config.getSession(from.id);
 
       if (!session) {
         // The account that added the bot never connected a workspace. Usually
@@ -146,8 +146,8 @@ export function registerMyChatMemberListener(
         propertyMapping: defaultMapping,
         addedAt: new Date().toISOString(),
       };
-      config.setChannelConfig(channelId, channelConfig);
-      config.incrementStat("channel_connected");
+      await config.setChannelConfig(channelId, channelConfig);
+      await config.incrementStat("channel_connected");
       log(`saved workspace=${session.workspaceId}`);
 
       const { text, extra } = buildPromotionMenu(channelConfig, workspaceName, l);
@@ -155,8 +155,10 @@ export function registerMyChatMemberListener(
     }
 
     if (action === "demoted") {
-      const wasTracked = config.getChannelConfig(channelId) !== undefined;
-      config.removeChannelConfig(channelId);
+      // Stop a running sync first: it would keep writing this channel's
+      // subscribers to the CRM, and must stop even if the save below fails.
+      stopSync(channelId);
+      const wasTracked = await config.removeChannelConfig(channelId);
       const removed = wasTracked ? "removed" : "removed_untracked";
       // Don't try to DM bots (including ourselves)
       if (from.is_bot) {
@@ -182,7 +184,7 @@ export function registerMyChatMemberListener(
     const lang = ctx.from?.language_code;
     const l = t(lang);
 
-    const session = config.getSession(chatId);
+    const session = await config.getSession(chatId);
     if (!session) {
       await ctx.answerCbQuery();
       await ctx.editMessageText(l.syncNowSessionExpired);
@@ -195,13 +197,21 @@ export function registerMyChatMemberListener(
       await ctx.answerCbQuery(l.syncAlreadyRunning);
       return;
     }
-    await ctx.answerCbQuery();
 
     let handedOff = false;
     try {
-      // Read title from the config saved at promotion time
-      const existingConfig = config.getChannelConfig(channelId);
-      const channelTitle = existingConfig?.channelTitle ?? `Channel ${channelId}`;
+      // Inside the try: if Telegram rejects the answer, the finally frees the channel.
+      await ctx.answerCbQuery();
+
+      // Only adding the bot connects a channel. An old button must not bring
+      // back a channel the bot was removed from, nor move one to the workspace
+      // the person switched to since.
+      const existingConfig = await config.getChannelConfig(channelId);
+      if (!existingConfig || existingConfig.workspaceId !== session.workspaceId) {
+        await ctx.editMessageText(l.syncChannelNotFound);
+        return;
+      }
+      const channelTitle = existingConfig.channelTitle;
 
       // Show progress right away: the access-hash lookup below can take several
       // seconds, and with no visible change customers tapped again.
@@ -237,21 +247,15 @@ export function registerMyChatMemberListener(
         return;
       }
 
-      config.setChannelConfig(channelId, {
-        ...(existingConfig ?? {
-          channelId,
-          channelTitle,
-          workspaceId: session.workspaceId,
-          apiKey: session.apiKey,
-          addedAt: new Date().toISOString(),
-        }),
-        channelId,
-        channelTitle,
-        workspaceId: session.workspaceId,
-        accountId,
-        accessHash,
-        apiKey: session.apiKey,
-      });
+      // The lookup above takes seconds: write only what it found, so a mapping
+      // changed meanwhile stays, and a channel removed or reconnected meanwhile
+      // is left alone.
+      // Same workspace, checked above: the session's key is the current one.
+      const found = { accountId, accessHash, apiKey: session.apiKey };
+      if (!(await config.updateChannelConfig(channelId, existingConfig.addedAt, found))) {
+        await ctx.editMessageText(l.syncChannelNotFound);
+        return;
+      }
 
       let lastProgressEdit = 0;
       const onProgress = async (synced: number, total: number) => {
@@ -304,18 +308,25 @@ export function registerMyChatMemberListener(
           onSearchProgress,
         });
 
-        // Update config with sync metadata
-        const channelConfig = config.getChannelConfig(channelId);
-        if (channelConfig) {
-          config.setChannelConfig(channelId, {
-            ...channelConfig,
-            lastSyncAt: new Date().toISOString(),
-            subscriberCount: result.total,
-          });
+        // Stopped (the bot was removed): report it as stopped, keep the old state.
+        const wasStopped = abortController.signal.aborted;
+        if (!wasStopped) {
+          // Only the sync's own fields, and only if this connection is still the
+          // channel's. The subscribers are in the CRM either way, so a failed
+          // save is logged and the result is still reported.
+          try {
+            const stillConnected = await config.updateChannelConfig(channelId, existingConfig.addedAt, {
+              lastSyncAt: new Date().toISOString(),
+              subscriberCount: result.total,
+            });
+            if (stillConnected) await config.incrementStat("sync_completed");
+          } catch (err) {
+            console.error(`[sync_now] Could not save the sync result for channel ${channelId}:`, err);
+          }
         }
 
         const completionText = [
-          l.syncComplete(channelTitle),
+          wasStopped ? l.syncStopped(channelTitle) : l.syncComplete(channelTitle),
           l.syncNewContacts(result.created),
           l.syncExisting(result.existing),
           l.syncPrivate(result.private),
@@ -362,7 +373,7 @@ export function registerMyChatMemberListener(
     const l = t(lang);
     await ctx.answerCbQuery();
 
-    const ch = config.getChannelConfig(channelId);
+    const ch = await config.getChannelConfig(channelId);
     if (!ch) {
       await ctx.editMessageText(l.settingsChannelNotFound);
       return;

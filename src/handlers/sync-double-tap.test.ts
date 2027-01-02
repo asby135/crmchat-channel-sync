@@ -91,15 +91,15 @@ async function settle() {
   for (let i = 0; i < 20; i++) await tick();
 }
 
-function makeConfig() {
+async function makeConfig() {
   const config = new ConfigStore(join(tmpdir(), `double-tap-${Date.now()}-${Math.random()}.json`));
-  config.setSession(CHAT_ID, {
+  await config.setSession(CHAT_ID, {
     apiKey: "sk_test",
     workspaceId: "ws1",
     organizationId: "org1",
     authenticatedAt: new Date().toISOString(),
   });
-  config.setChannelConfig(CHANNEL_ID, {
+  await config.setChannelConfig(CHANNEL_ID, {
     channelId: CHANNEL_ID,
     channelTitle: "Gosha from the block",
     workspaceId: "ws1",
@@ -111,7 +111,7 @@ function makeConfig() {
   return config;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.mocked(resolveAccountAndAccessHash).mockReset();
@@ -121,7 +121,7 @@ beforeEach(() => {
 // ── Tests ─────────────────────────────────────────────────────────────
 
 describe("sync claim", () => {
-  it("allows one sync per channel and frees it on release", () => {
+  it("allows one sync per channel and frees it on release", async () => {
     const first = claimSync(1);
     expect(first).not.toBeNull();
     expect(claimSync(1)).toBeNull();
@@ -134,14 +134,14 @@ describe("sync claim", () => {
     releaseSync(2, claimSync(2) ?? new AbortController());
   });
 
-  it("ignores a release from a controller that no longer owns the channel", () => {
+  it("ignores a release from a controller that no longer owns the channel", async () => {
     const owner = claimSync(3)!;
     releaseSync(3, new AbortController());
     expect(claimSync(3)).toBeNull();
     releaseSync(3, owner);
   });
 
-  it("stop aborts the running sync but keeps the claim until it winds down", () => {
+  it("stop aborts the running sync but keeps the claim until it winds down", async () => {
     const owner = claimSync(4)!;
     expect(stopSync(4)).toBe(true);
     expect(owner.signal.aborted).toBe(true);
@@ -157,7 +157,7 @@ describe("double tap on the sync button", () => {
   // not modified". Landing a moment later it would have run a second sync.
   it("shows progress immediately and runs exactly one sync", async () => {
     const { bot, find } = fakeBot();
-    registerSyncHandler(bot, makeConfig());
+    registerSyncHandler(bot, await makeConfig());
     const lookup = holdLookup();
 
     const first = tap(find, `sync_channel:${CHANNEL_ID}`);
@@ -184,7 +184,7 @@ describe("double tap on the sync button", () => {
 
   it("blocks the post-add 'Sync now' button while /sync is running, and vice versa", async () => {
     const { bot, find } = fakeBot();
-    const config = makeConfig();
+    const config = await makeConfig();
     registerSyncHandler(bot, config);
     registerMyChatMemberListener(bot, config);
     const lookup = holdLookup();
@@ -205,7 +205,7 @@ describe("double tap on the sync button", () => {
 
   it("frees the channel when the lookup fails, so the customer can retry", async () => {
     const { bot, find } = fakeBot();
-    registerSyncHandler(bot, makeConfig());
+    registerSyncHandler(bot, await makeConfig());
     const lookup = holdLookup();
 
     const first = tap(find, `sync_channel:${CHANNEL_ID}`);

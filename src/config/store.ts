@@ -23,12 +23,6 @@ export class ConfigStore {
     return this._saveChain;
   }
 
-  private enqueueSave(): void {
-    this._saveChain = this._saveChain.then(() => this._doSave()).catch(err => {
-      console.error("[ConfigStore] Save failed:", err);
-    });
-  }
-
   async load(): Promise<void> {
     try {
       const raw = await readFile(this.filePath, "utf-8");
@@ -44,9 +38,17 @@ export class ConfigStore {
     }
   }
 
+  /**
+   * Write the whole config to disk. Rejects if this write fails, so the caller
+   * can say so; the queue keeps going for later writes. The change stays in
+   * memory and reaches the disk with the next successful save.
+   */
   async save(): Promise<void> {
-    this.enqueueSave();
-    await this._saveChain;
+    const write = this._saveChain.then(() => this._doSave());
+    this._saveChain = write.catch((err) => {
+      console.error("[ConfigStore] Save failed:", err);
+    });
+    await write;
   }
 
   private async _doSave(): Promise<void> {
@@ -59,66 +61,100 @@ export class ConfigStore {
   }
 
   // --- Channel configs ---
+  //
+  // Every method is async. A write resolves once it is on disk and rejects if
+  // saving failed, so the callers work the same once this store is backed by
+  // Postgres. Reads return copies: changing one never changes what is stored.
 
-  getChannelConfig(channelId: number): ChannelConfig | undefined {
-    return this.config.channels[String(channelId)];
+  async getChannelConfig(channelId: number): Promise<ChannelConfig | undefined> {
+    return copy(this.config.channels[String(channelId)]);
   }
 
-  setChannelConfig(channelId: number, config: ChannelConfig): void {
-    this.config.channels[String(channelId)] = config;
-    this.enqueueSave();
+  /** Store a whole channel: only for connecting it. Later changes use updateChannelConfig. */
+  async setChannelConfig(channelId: number, config: ChannelConfig): Promise<void> {
+    this.config.channels[String(channelId)] = copy(config);
+    await this.save();
   }
 
-  removeChannelConfig(channelId: number): void {
+  /**
+   * Change some fields of a channel, only while it is still the connection the
+   * caller read: `addedAt` is that connection's. Returns false and writes
+   * nothing if the channel is gone, or was removed and connected again
+   * meanwhile (possibly to another workspace). Fields not named keep their
+   * current value, even if they changed since the caller read the channel.
+   */
+  async updateChannelConfig(
+    channelId: number,
+    addedAt: string,
+    patch: Partial<Omit<ChannelConfig, "channelId" | "addedAt">>,
+  ): Promise<boolean> {
+    const current = this.config.channels[String(channelId)];
+    if (!current || current.addedAt !== addedAt) return false;
+    this.config.channels[String(channelId)] = { ...current, ...copy(patch) };
+    await this.save();
+    return true;
+  }
+
+  /** Returns whether the channel was connected. */
+  async removeChannelConfig(channelId: number): Promise<boolean> {
+    const existed = String(channelId) in this.config.channels;
     delete this.config.channels[String(channelId)];
-    this.enqueueSave();
+    await this.save();
+    return existed;
   }
 
-  getAllChannelConfigs(): ChannelConfig[] {
-    return Object.values(this.config.channels);
+  async getAllChannelConfigs(): Promise<ChannelConfig[]> {
+    return Object.values(this.config.channels).map((c) => copy(c));
   }
 
   // --- Sessions ---
 
-  getSession(chatId: number): SessionData | undefined {
-    return this.config.sessions[String(chatId)];
+  async getSession(chatId: number): Promise<SessionData | undefined> {
+    return copy(this.config.sessions[String(chatId)]);
   }
 
-  setSession(chatId: number, session: SessionData): void {
-    this.config.sessions[String(chatId)] = session;
-    this.enqueueSave();
+  async setSession(chatId: number, session: SessionData): Promise<void> {
+    this.config.sessions[String(chatId)] = copy(session);
+    await this.save();
   }
 
-  removeSession(chatId: number): void {
+  async removeSession(chatId: number): Promise<void> {
     delete this.config.sessions[String(chatId)];
-    this.enqueueSave();
+    await this.save();
   }
 
   // --- Lookups ---
 
-  getChannelsByWorkspace(workspaceId: string): ChannelConfig[] {
-    return Object.values(this.config.channels).filter(
-      (c) => c.workspaceId === workspaceId
-    );
+  async getChannelsByWorkspace(workspaceId: string): Promise<ChannelConfig[]> {
+    return Object.values(this.config.channels)
+      .filter((c) => c.workspaceId === workspaceId)
+      .map((c) => copy(c));
   }
 
   // --- Stats (per-day counters keyed by YYYY-MM-DD UTC) ---
 
-  /** Increment the counter for `event` on today's UTC date. */
-  incrementStat(event: StatEvent, now: Date = new Date()): void {
+  /**
+   * Increment the counter for `event` on today's UTC date. Best effort: a
+   * failed save is logged and never fails the action being counted.
+   */
+  async incrementStat(event: StatEvent, now: Date = new Date()): Promise<void> {
     const key = isoDate(now);
     if (!this.config.stats) this.config.stats = {};
     const day = this.config.stats[key] ?? {};
     day[event] = (day[event] ?? 0) + 1;
     this.config.stats[key] = day;
-    this.enqueueSave();
+    try {
+      await this.save();
+    } catch {
+      // Already logged by save(); the count reaches disk with the next save.
+    }
   }
 
   /**
    * Sum each stat over the trailing `days` UTC days, ending at `now` (inclusive).
    * `days = 7` returns the rolling week including today.
    */
-  rollupStats(days: number, now: Date = new Date()): Record<StatEvent, number> {
+  async rollupStats(days: number, now: Date = new Date()): Promise<Record<StatEvent, number>> {
     const out: Record<StatEvent, number> = {
       bot_started: 0,
       workspace_connected: 0,
@@ -137,6 +173,10 @@ export class ConfigStore {
     }
     return out;
   }
+}
+
+function copy<T>(value: T): T {
+  return value === undefined ? value : structuredClone(value);
 }
 
 function isoDate(d: Date): string {
