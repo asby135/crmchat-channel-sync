@@ -69,3 +69,16 @@
 - **Why:** The duplicate check now reads the whole workspace. Full contacts with all custom fields are kept in memory only to take two fields from each. A workspace with 100,000 contacts can need 100 MB or more per running sync, in the one process that serves every customer.
 - **Effort:** S (human: ~3 hours / CC: ~15 min)
 - **Context:** Found by the performance and red team reviews of branch `t2a-ci-regression-tests`, 2026-12-30. Not urgent while customer workspaces are small; do it before the first very large customer or together with T2d.
+
+## P3: Migrations that run outside a transaction
+- **What:** Let a migration file opt out of the runner's transaction (a first-line marker such as `-- migrate:no-transaction`), limited to one statement, for `CREATE INDEX CONCURRENTLY` and similar.
+- **Why:** The runner refuses `CONCURRENTLY` because it wraps every file in a transaction. A plain `CREATE INDEX` on a large live table blocks the bot's writes to it while the index builds.
+- **Effort:** S (human: ~3 hours / CC: ~15 min)
+- **Depends on:** a table big enough that a plain index build hurts.
+- **Context:** From the review of branch `t2b-1-db-foundation`, 2027-01-02. A failed concurrent build leaves an INVALID index; such a file should drop it first (`DROP INDEX CONCURRENTLY IF EXISTS`). Keep the statement-level checks in `src/db/migrate.ts` for every other file.
+
+## P3: Railway settings in the repository (railway.json)
+- **What:** Commit `railway.json` with the pre-deploy command, draining time and restart policy, so they are reviewed and versioned like code.
+- **Why:** Today they live only in the Railway dashboard. A re-created service or a new environment silently loses the pre-deploy migration, and the bot would start on a schema it does not know.
+- **Effort:** S (human: ~1 hour / CC: ~10 min)
+- **Context:** From the review of branch `t2b-1-db-foundation`, 2027-01-02. Deferred because a config file overrides the dashboard's build and start settings, which are not visible from the repo: copy them from Railway first. Until then the startup check planned in T2b-2 (schema matches the code, else exit) is the guard.

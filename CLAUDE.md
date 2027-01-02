@@ -19,3 +19,9 @@ Key routing rules:
 - Architecture review → invoke plan-eng-review
 - Save progress, checkpoint, resume → invoke checkpoint
 - Code quality, health check → invoke health
+
+## Testing
+
+- Framework: vitest. CI runs `pnpm typecheck`, `pnpm build`, `pnpm migrate` and `pnpm test` on every push.
+- Locally `pnpm test` fails with "vitest: command not found": the colon in the folder name `Group:Channel Sync` breaks PATH. Run `node node_modules/vitest/vitest.mjs run` and `node node_modules/typescript/bin/tsc --noEmit` instead.
+- Database tests need `TEST_DATABASE_URL`. Start the test database with `pnpm db:test:up` (postgres:16 in Docker on port 5433), then set `TEST_DATABASE_URL=postgres://bot:bot@localhost:5433/bot_test`. Without it they are skipped locally; in CI a missing database fails the run.

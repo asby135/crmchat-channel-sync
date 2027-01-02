@@ -19,6 +19,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    # Database tests run against a real Postgres; each test uses its own schema.
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bot
+          POSTGRES_PASSWORD: bot
+          POSTGRES_DB: bot_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bot -d bot_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://bot:bot@localhost:5432/bot_test
+      TEST_DATABASE_URL: postgres://bot:bot@localhost:5432/bot_test
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +56,13 @@ jobs:
 
       - name: Type check
         run: pnpm typecheck
+
+      - name: Build
+        run: pnpm build
+
+      # The same command Railway runs before each deploy.
+      - name: Migrations
+        run: pnpm migrate
 
       - name: Tests
         run: pnpm test
