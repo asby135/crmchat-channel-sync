@@ -9,6 +9,7 @@ import { registerMyChatMemberListener } from "./listeners/my-chat-member.js";
 import { registerChatMemberListener } from "./listeners/chat-member.js";
 import { t } from "./i18n/index.js";
 import { describeErrorForLog, describeUpdateForLog } from "./lib/error-log.js";
+import { runMain, setCommandsSafely } from "./lib/startup.js";
 
 const token = process.env.BOT_TOKEN;
 if (!token) throw new Error("BOT_TOKEN required");
@@ -70,12 +71,21 @@ async function main() {
     }
   });
 
-  // Register bot commands menu with Telegram
-  await bot.telegram.setMyCommands([
-    { command: "start", description: "Connect your CRMChat account" },
-    { command: "sync", description: "Sync channel subscribers" },
-    { command: "settings", description: "Configure property mappings" },
-  ]);
+  // Command menu in Telegram; a failure here must not keep the bot down.
+  await setCommandsSafely(bot.telegram);
+
+  // Before launch: in Telegraf 4.16 launch() only returns once the bot stops,
+  // so handlers registered after it never took effect.
+  // A signal before polling started has nothing to stop: just exit.
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.once(signal, () => {
+      try {
+        bot.stop(signal);
+      } catch {
+        process.exit(0);
+      }
+    });
+  }
 
   console.log("Channel Parser Bot starting...");
   await bot.launch({
@@ -86,9 +96,8 @@ async function main() {
       "chat_member",
     ],
   });
-
-  process.once("SIGINT", () => bot.stop("SIGINT"));
-  process.once("SIGTERM", () => bot.stop("SIGTERM"));
 }
 
-main().catch(console.error);
+// A failed start (Telegram unreachable, unreadable config) exits with code 1,
+// so Railway restarts the bot instead of treating the exit as a success.
+void runMain(main);
