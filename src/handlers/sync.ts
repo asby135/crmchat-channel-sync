@@ -464,14 +464,14 @@ export function registerSyncHandler(bot: Telegraf, config: ConfigStore): void {
     const chatId = ctx.chat.id;
     const lang = ctx.from?.language_code;
     const l = t(lang);
-    const session = config.getSession(chatId);
+    const session = await config.getSession(chatId);
 
     if (!session) {
       await ctx.reply(l.syncNeedConnect);
       return;
     }
 
-    const channels = config.getChannelsByWorkspace(session.workspaceId);
+    const channels = await config.getChannelsByWorkspace(session.workspaceId);
     if (channels.length === 0) {
       // The step where a stalled setup surfaces: workspace connected, no channel saved.
       console.log(
@@ -502,7 +502,7 @@ export function registerSyncHandler(bot: Telegraf, config: ConfigStore): void {
     const lang = ctx.from?.language_code;
     const l = t(lang);
 
-    const channelConfig = config.getChannelConfig(channelId);
+    const channelConfig = await config.getChannelConfig(channelId);
     if (!channelConfig) {
       await ctx.answerCbQuery();
       await ctx.editMessageText(l.syncChannelNotFound);
@@ -531,10 +531,11 @@ export function registerSyncHandler(bot: Telegraf, config: ConfigStore): void {
       await ctx.answerCbQuery(l.syncAlreadyRunning);
       return;
     }
-    await ctx.answerCbQuery();
 
     let handedOff = false;
     try {
+      // Inside the try: if Telegram rejects the answer, the finally frees the channel.
+      await ctx.answerCbQuery();
       const client = new CrmChatClient(channelConfig.apiKey);
       const channelTitle = channelConfig.channelTitle;
 
@@ -566,16 +567,16 @@ export function registerSyncHandler(bot: Telegraf, config: ConfigStore): void {
           );
           accountId = resolved.accountId;
           accessHash = resolved.accessHash;
-          // Persist so we don't have to resolve again
-          config.setChannelConfig(channelId, {
-            ...channelConfig,
-            accountId,
-            accessHash,
-          });
         } catch (err) {
           await ctx.editMessageText(
             l.syncFailed(channelTitle, localizeBotError(err, l)),
           );
+          return;
+        }
+        // Persist so we don't have to resolve again. The lookup takes seconds:
+        // if the bot was removed meanwhile, don't sync a channel that is gone.
+        if (!(await config.updateChannelConfig(channelId, channelConfig.addedAt, { accountId, accessHash }))) {
+          await ctx.editMessageText(l.syncChannelNotFound);
           return;
         }
       }
@@ -643,13 +644,20 @@ export function registerSyncHandler(bot: Telegraf, config: ConfigStore): void {
         // Stopped before any subscriber was read: keep the last known count.
         const stoppedBeforeRead = abortController.signal.aborted && result.total === 0;
         if (!stoppedBeforeRead) {
-          // Update config with sync metadata
-          config.setChannelConfig(channelId, {
-            ...channelConfig,
-            lastSyncAt: new Date().toISOString(),
-            subscriberCount: result.total,
-          });
-          config.incrementStat("sync_completed");
+          // Only the sync's own fields, and only if this connection is still
+          // the channel's: settings changed meanwhile stay, a removed or
+          // reconnected channel is left alone.
+          // The subscribers are in the CRM either way: a failed save is logged
+          // and the result is still reported, not turned into "sync failed".
+          try {
+            const stillConnected = await config.updateChannelConfig(channelId, channelConfig.addedAt, {
+              lastSyncAt: new Date().toISOString(),
+              subscriberCount: result.total,
+            });
+            if (stillConnected) await config.incrementStat("sync_completed");
+          } catch (err) {
+            console.error(`[sync] Could not save the sync result for channel ${channelId}:`, err);
+          }
         }
       } catch (err) {
         syncErr = err;

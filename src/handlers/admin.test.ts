@@ -15,57 +15,57 @@ beforeEach(async () => {
 });
 
 describe("parseAdminIds", () => {
-  it("parses comma-separated and space-separated lists", () => {
+  it("parses comma-separated and space-separated lists", async () => {
     expect(parseAdminIds("123,456 789")).toEqual(new Set([123, 456, 789]));
   });
 
-  it("returns an empty set for undefined / empty / whitespace", () => {
+  it("returns an empty set for undefined / empty / whitespace", async () => {
     expect(parseAdminIds(undefined)).toEqual(new Set());
     expect(parseAdminIds("")).toEqual(new Set());
     expect(parseAdminIds("   ")).toEqual(new Set());
   });
 
-  it("ignores non-numeric and non-positive entries", () => {
+  it("ignores non-numeric and non-positive entries", async () => {
     expect(parseAdminIds("123, abc, -1, 0, 456")).toEqual(new Set([123, 456]));
   });
 });
 
 describe("ConfigStore stats", () => {
-  it("rolls up the trailing N days inclusive of today", () => {
+  it("rolls up the trailing N days inclusive of today", async () => {
     const today = new Date("2026-04-15T12:00:00Z");
     // 3 events today, 2 yesterday, 1 last week
-    store.incrementStat("bot_started", today);
-    store.incrementStat("bot_started", today);
-    store.incrementStat("bot_started", today);
+    await store.incrementStat("bot_started", today);
+    await store.incrementStat("bot_started", today);
+    await store.incrementStat("bot_started", today);
     const yesterday = new Date("2026-04-14T12:00:00Z");
-    store.incrementStat("bot_started", yesterday);
-    store.incrementStat("workspace_connected", yesterday);
+    await store.incrementStat("bot_started", yesterday);
+    await store.incrementStat("workspace_connected", yesterday);
     const lastWeek = new Date("2026-04-09T12:00:00Z");
-    store.incrementStat("bot_started", lastWeek);
+    await store.incrementStat("bot_started", lastWeek);
 
-    const week = store.rollupStats(7, today);
+    const week = await store.rollupStats(7, today);
     expect(week.bot_started).toBe(5); // today + yesterday + 7 days back inclusive
     expect(week.workspace_connected).toBe(1);
     expect(week.channel_connected).toBe(0);
     expect(week.sync_completed).toBe(0);
   });
 
-  it("ignores days outside the window", () => {
+  it("ignores days outside the window", async () => {
     const today = new Date("2026-04-15T12:00:00Z");
     const longAgo = new Date("2026-01-01T12:00:00Z");
-    store.incrementStat("bot_started", today);
-    store.incrementStat("bot_started", longAgo);
+    await store.incrementStat("bot_started", today);
+    await store.incrementStat("bot_started", longAgo);
 
-    const week = store.rollupStats(7, today);
+    const week = await store.rollupStats(7, today);
     expect(week.bot_started).toBe(1);
 
-    const month = store.rollupStats(30, today);
+    const month = await store.rollupStats(30, today);
     expect(month.bot_started).toBe(1);
   });
 });
 
 describe("formatAdminStats", () => {
-  it("renders a 4-stage funnel with conversion percentages", () => {
+  it("renders a 4-stage funnel with conversion percentages", async () => {
     const week = {
       bot_started: 100,
       workspace_connected: 50,
@@ -92,7 +92,7 @@ describe("formatAdminStats", () => {
     expect(out).not.toMatch(/Bot started.*100%/);
   });
 
-  it("shows em-dash for percentages when previous stage is zero", () => {
+  it("shows em-dash for percentages when previous stage is zero", async () => {
     const empty = {
       bot_started: 0,
       workspace_connected: 0,

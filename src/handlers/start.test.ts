@@ -42,7 +42,7 @@ function singlePage<T>(data: T[]) {
 let fetchSpy: ReturnType<typeof vi.fn>;
 let config: ConfigStore;
 
-beforeEach(() => {
+beforeEach(async () => {
   fetchSpy = vi.fn();
   vi.stubGlobal("fetch", fetchSpy);
   config = new ConfigStore("/tmp/test-start-config.json");
@@ -65,7 +65,7 @@ describe("validateAndCreateSession", () => {
 
     expect(result).toEqual({ workspaceName: "Main Workspace" });
 
-    const session = config.getSession(chatId);
+    const session = await config.getSession(chatId);
     expect(session).toBeDefined();
     expect(session!.apiKey).toBe("sk_valid_key");
     expect(session!.workspaceId).toBe("ws1");
@@ -83,7 +83,7 @@ describe("validateAndCreateSession", () => {
     expect(result).toEqual({
       error: "Invalid API key. Check Settings > API Keys in CRMChat.",
     });
-    expect(config.getSession(chatId)).toBeUndefined();
+    expect(await config.getSession(chatId)).toBeUndefined();
   });
 
   it("API unreachable returns network error message", async () => {
@@ -94,7 +94,7 @@ describe("validateAndCreateSession", () => {
     expect(result).toEqual({
       error: "Could not reach CRMChat API. Please try again.",
     });
-    expect(config.getSession(chatId)).toBeUndefined();
+    expect(await config.getSession(chatId)).toBeUndefined();
   });
 
   it("no organizations found returns error", async () => {
@@ -179,7 +179,7 @@ describe("buildWorkspacePicker", () => {
 
   // Regression: an agency API key with >100 workspaces produced one button each,
   // and Telegram rejected the message with "reply markup is too long".
-  it("stays far under Telegram's 100-button limit for a huge workspace list", () => {
+  it("stays far under Telegram's 100-button limit for a huge workspace list", async () => {
     const workspaces = makeWorkspaces(150);
     const pages = Math.ceil(150 / WORKSPACE_PAGE_SIZE);
 
@@ -189,7 +189,7 @@ describe("buildWorkspacePicker", () => {
     }
   });
 
-  it("covers every workspace exactly once across pages", () => {
+  it("covers every workspace exactly once across pages", async () => {
     const workspaces = makeWorkspaces(35);
     const seen = new Set<string>();
     for (let page = 0; page < 4; page++) {
@@ -200,13 +200,13 @@ describe("buildWorkspacePicker", () => {
     expect(seen.size).toBe(35);
   });
 
-  it("shows no nav row when everything fits on one page", () => {
+  it("shows no nav row when everything fits on one page", async () => {
     const rows = keyboardOf(buildWorkspacePicker(makeWorkspaces(3), 0, l).extra);
     expect(rows).toHaveLength(3);
     expect(rows.flat().every((b) => b.callback_data.startsWith("pick_ws:"))).toBe(true);
   });
 
-  it("omits back on the first page and forward on the last", () => {
+  it("omits back on the first page and forward on the last", async () => {
     const workspaces = makeWorkspaces(25);
 
     const first = keyboardOf(buildWorkspacePicker(workspaces, 0, l).extra).at(-1)!;
@@ -217,13 +217,13 @@ describe("buildWorkspacePicker", () => {
     expect(last.map((b) => b.callback_data)).toEqual(["ws_page:1", "noop"]);
   });
 
-  it("clamps an out-of-range page", () => {
+  it("clamps an out-of-range page", async () => {
     const result = buildWorkspacePicker(makeWorkspaces(25), 99, l);
     expect(result.page).toBe(2);
     expect(buildWorkspacePicker(makeWorkspaces(25), -5, l).page).toBe(0);
   });
 
-  it("sorts by name and keeps the pick_ws callback format", () => {
+  it("sorts by name and keeps the pick_ws callback format", async () => {
     const workspaces: Workspace[] = [
       { id: "b", name: "Beta", organizationId: "o1" },
       { id: "a", name: "Alpha", organizationId: "o2" },
@@ -233,7 +233,7 @@ describe("buildWorkspacePicker", () => {
     expect(buttons[0].callback_data).toBe("pick_ws:a:o2");
   });
 
-  it("keeps every callback_data within Telegram's 64-byte limit", () => {
+  it("keeps every callback_data within Telegram's 64-byte limit", async () => {
     const workspaces = makeWorkspaces(150);
     for (let page = 0; page < 15; page++) {
       for (const b of keyboardOf(buildWorkspacePicker(workspaces, page, l).extra).flat()) {
@@ -242,7 +242,7 @@ describe("buildWorkspacePicker", () => {
     }
   });
 
-  it("mentions the workspace count only when paginated", () => {
+  it("mentions the workspace count only when paginated", async () => {
     expect(buildWorkspacePicker(makeWorkspaces(3), 0, l).text).toBe(l.pickWorkspace);
     expect(buildWorkspacePicker(makeWorkspaces(150), 0, l).text).toContain("150");
   });
@@ -272,7 +272,7 @@ describe("/start (regression)", () => {
     ],
   };
 
-  function setup(crmOptions: Parameters<typeof installFakeCrm>[0] = twoOrgs) {
+  async function setup(crmOptions: Parameters<typeof installFakeCrm>[0] = twoOrgs) {
     const chat = { id: nextChat++, lang: "en" };
     const store = tempConfigStore("start");
     const crm = installFakeCrm(crmOptions);
@@ -283,7 +283,7 @@ describe("/start (regression)", () => {
     return { ...harness, crm, store, chat, type, press };
   }
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
   afterEach(async () => {
@@ -293,7 +293,7 @@ describe("/start (regression)", () => {
   });
 
   it("an sk_ payload shows every workspace of every organization, sorted", async () => {
-    const s = setup();
+    const s = await setup();
 
     await s.type("/start sk_live_key");
 
@@ -303,76 +303,76 @@ describe("/start (regression)", () => {
       ["Sales", "pick_ws:ws_b:org1"],
     ]);
     // Nothing is saved before the customer picks.
-    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+    expect(await s.store.getSession(s.chat.id)).toBeUndefined();
     // The key is sent to CRMChat as the bearer token, never echoed back.
     expect(s.crm.authorizations[0]).toBe("Bearer sk_live_key");
     expect(s.texts().join("\n")).not.toContain("sk_live_key");
   });
 
   it("picking a workspace saves the session and confirms", async () => {
-    const s = setup();
+    const s = await setup();
     await s.type("/start sk_live_key");
 
     await s.press("pick_ws:ws_a:org2");
 
     expect(s.lastText()).toBe(en.connectedToWorkspace("Marketing"));
-    expect(s.store.getSession(s.chat.id)).toMatchObject({
+    expect(await s.store.getSession(s.chat.id)).toMatchObject({
       apiKey: "sk_live_key",
       workspaceId: "ws_a",
       organizationId: "org2",
     });
-    expect(s.store.rollupStats(1)).toMatchObject({ bot_started: 1, workspace_connected: 1 });
+    expect(await s.store.rollupStats(1)).toMatchObject({ bot_started: 1, workspace_connected: 1 });
   });
 
   it("a key pasted as text starts the same picker", async () => {
-    const s = setup();
+    const s = await setup();
 
     await s.type("sk_pasted_key");
 
     expect(s.lastText()).toBe(en.pickWorkspace);
     await s.press("pick_ws:ws_b:org1");
-    expect(s.store.getSession(s.chat.id)?.apiKey).toBe("sk_pasted_key");
+    expect((await s.store.getSession(s.chat.id))?.apiKey).toBe("sk_pasted_key");
   });
 
   it("a rejected key says so and saves nothing", async () => {
-    const s = setup();
+    const s = await setup();
     s.crm.failWith("GET /organizations", 401);
 
     await s.type("/start sk_bad");
 
     expect(s.lastText()).toBe(en.invalidApiKey);
-    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+    expect(await s.store.getSession(s.chat.id)).toBeUndefined();
   });
 
   it("picking a workspace while CRMChat is down saves nothing", async () => {
-    const s = setup();
+    const s = await setup();
     await s.type("/start sk_live_key");
     s.crm.failWith("GET /workspaces", 500);
 
     await s.press("pick_ws:ws_a:org2");
 
     expect(s.lastText()).toBe(en.apiUnreachable);
-    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+    expect(await s.store.getSession(s.chat.id)).toBeUndefined();
   });
 
   it("picking a workspace that no longer exists saves nothing", async () => {
-    const s = setup();
+    const s = await setup();
     await s.type("/start sk_live_key");
     s.crm.state.workspaces = s.crm.state.workspaces.filter((w) => w.id !== "ws_a");
 
     await s.press("pick_ws:ws_a:org2");
 
     expect(s.lastText()).toBe(en.noWorkspaces);
-    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+    expect(await s.store.getSession(s.chat.id)).toBeUndefined();
   });
 
   it("a picker button without a pending key asks to start again", async () => {
-    const s = setup();
+    const s = await setup();
 
     await s.press("pick_ws:ws_a:org2");
 
     expect(s.lastText()).toBe(en.settingsSessionExpired);
-    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+    expect(await s.store.getSession(s.chat.id)).toBeUndefined();
   });
 
   it("pages through more than one page of workspaces", async () => {
@@ -381,7 +381,7 @@ describe("/start (regression)", () => {
       name: `Space ${String(i).padStart(2, "0")}`,
       organizationId: "org1",
     }));
-    const s = setup({ organizations: [{ id: "org1", name: "Acme" }], workspaces });
+    const s = await setup({ organizations: [{ id: "org1", name: "Acme" }], workspaces });
     await s.type("/start sk_agency");
     expect(s.lastButtons().filter((b) => b.callback_data?.startsWith("pick_ws:"))).toHaveLength(
       WORKSPACE_PAGE_SIZE,
@@ -394,7 +394,7 @@ describe("/start (regression)", () => {
   });
 
   it("without a key and without a session shows the welcome text", async () => {
-    const s = setup();
+    const s = await setup();
 
     await s.type("/start");
 
@@ -402,7 +402,7 @@ describe("/start (regression)", () => {
   });
 
   it("a payload that is not a key is treated like no payload", async () => {
-    const s = setup();
+    const s = await setup();
 
     await s.type("/start c_abc123");
 
@@ -411,8 +411,8 @@ describe("/start (regression)", () => {
   });
 
   it("with a session and no channels shows the main menu for that workspace", async () => {
-    const s = setup();
-    s.store.setSession(s.chat.id, {
+    const s = await setup();
+    await s.store.setSession(s.chat.id, {
       apiKey: "sk_live_key",
       workspaceId: "ws_b",
       organizationId: "org1",
@@ -426,8 +426,8 @@ describe("/start (regression)", () => {
   });
 
   it("switching workspace forgets the session", async () => {
-    const s = setup();
-    s.store.setSession(s.chat.id, {
+    const s = await setup();
+    await s.store.setSession(s.chat.id, {
       apiKey: "sk_live_key",
       workspaceId: "ws_b",
       organizationId: "org1",
@@ -437,6 +437,6 @@ describe("/start (regression)", () => {
     await s.press("switch_workspace");
 
     expect(s.lastText()).toBe(en.switchWorkspaceMsg);
-    expect(s.store.getSession(s.chat.id)).toBeUndefined();
+    expect(await s.store.getSession(s.chat.id)).toBeUndefined();
   });
 });

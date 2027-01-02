@@ -25,41 +25,41 @@ vi.mock("../lib/rate-limiter.js", async (importOriginal) => ({
 
 describe("classifyChatMemberChange", () => {
   // Join cases
-  it("left -> member = joined", () => {
+  it("left -> member = joined", async () => {
     expect(classifyChatMemberChange("left", "member")).toBe("joined");
   });
 
-  it("kicked -> member = joined", () => {
+  it("kicked -> member = joined", async () => {
     expect(classifyChatMemberChange("kicked", "member")).toBe("joined");
   });
 
-  it("restricted -> member = joined", () => {
+  it("restricted -> member = joined", async () => {
     expect(classifyChatMemberChange("restricted", "member")).toBe("joined");
   });
 
   // Leave cases
-  it("member -> left = left", () => {
+  it("member -> left = left", async () => {
     expect(classifyChatMemberChange("member", "left")).toBe("left");
   });
 
-  it("member -> kicked = left", () => {
+  it("member -> kicked = left", async () => {
     expect(classifyChatMemberChange("member", "kicked")).toBe("left");
   });
 
-  it("administrator -> left = left", () => {
+  it("administrator -> left = left", async () => {
     expect(classifyChatMemberChange("administrator", "left")).toBe("left");
   });
 
   // Ignore cases
-  it("member -> administrator = ignore (promotion, not a join)", () => {
+  it("member -> administrator = ignore (promotion, not a join)", async () => {
     expect(classifyChatMemberChange("member", "administrator")).toBe("ignore");
   });
 
-  it("administrator -> member = ignore (demotion, not a leave)", () => {
+  it("administrator -> member = ignore (demotion, not a leave)", async () => {
     expect(classifyChatMemberChange("administrator", "member")).toBe("ignore");
   });
 
-  it("left -> left = ignore", () => {
+  it("left -> left = ignore", async () => {
     expect(classifyChatMemberChange("left", "left")).toBe("ignore");
   });
 });
@@ -86,7 +86,7 @@ function mockClient(properties: Property[]) {
 const user = { id: 12345, first_name: "Ivan", username: "ivan" };
 
 describe("createContactForUser", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     clearOwnerCache();
   });
 
@@ -177,9 +177,9 @@ function channel(propertyMapping?: PropertyMapping): ChannelConfig {
 
 const ivan = { id: 555, first_name: "Ivan", last_name: "Petrov", username: "ivanp" };
 
-function setup(opts: { channel?: ChannelConfig | null; contacts?: FakeCrmOptions["contacts"] } = {}) {
+async function setup(opts: { channel?: ChannelConfig | null; contacts?: FakeCrmOptions["contacts"] } = {}) {
   const config = tempConfigStore("chat-member");
-  if (opts.channel !== null) config.setChannelConfig(CHANNEL_ID, opts.channel ?? channel(mapping));
+  if (opts.channel !== null) await config.setChannelConfig(CHANNEL_ID, opts.channel ?? channel(mapping));
   const crm = installFakeCrm({ properties: [stageProperty], contacts: opts.contacts });
   const harness = createTestBot();
   registerChatMemberListener(harness.bot, config);
@@ -196,7 +196,7 @@ const existingIvan = {
 };
 
 describe("chat_member join (handleJoin)", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     clearOwnerCache();
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
@@ -207,7 +207,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("creates a contact with the join value for a new person", async () => {
-    const { bot, crm } = setup();
+    const { bot, crm } = await setup();
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
 
@@ -223,7 +223,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("creates a contact without custom fields when no mapping is set", async () => {
-    const { bot, crm } = setup({ channel: channel(undefined) });
+    const { bot, crm } = await setup({ channel: channel(undefined) });
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
 
@@ -233,7 +233,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("updates an existing contact to the join value and creates nothing", async () => {
-    const { bot, crm } = setup({ contacts: [existingIvan] });
+    const { bot, crm } = await setup({ contacts: [existingIvan] });
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "kicked", "member"));
 
@@ -248,7 +248,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("leaves an existing contact untouched when no mapping is set", async () => {
-    const { bot, crm } = setup({ channel: channel(undefined), contacts: [existingIvan] });
+    const { bot, crm } = await setup({ channel: channel(undefined), contacts: [existingIvan] });
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
 
@@ -256,7 +256,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("looks the person up by Telegram ID in the channel's workspace", async () => {
-    const { bot, crm } = setup();
+    const { bot, crm } = await setup();
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
 
@@ -267,7 +267,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("ignores channels the bot does not track", async () => {
-    const { bot, crm } = setup({ channel: null });
+    const { bot, crm } = await setup({ channel: null });
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "left", "member"));
 
@@ -275,7 +275,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("ignores bots joining", async () => {
-    const { bot, crm } = setup();
+    const { bot, crm } = await setup();
 
     await bot.handleUpdate(
       chatMemberUpdate(CHANNEL_ID, { ...ivan, is_bot: true }, "left", "member"),
@@ -285,7 +285,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("ignores a promotion of a member to admin", async () => {
-    const { bot, crm } = setup({ contacts: [existingIvan] });
+    const { bot, crm } = await setup({ contacts: [existingIvan] });
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "member", "administrator"));
 
@@ -293,7 +293,7 @@ describe("chat_member join (handleJoin)", () => {
   });
 
   it("does not throw when the CRMChat key is rejected", async () => {
-    const { bot, crm } = setup();
+    const { bot, crm } = await setup();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     crm.failWith("GET /workspaces/:ws/contacts", 401);
 
@@ -305,7 +305,7 @@ describe("chat_member join (handleJoin)", () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("Auth error (401)"));
   });
   it("does not throw when creating the contact fails, and logs it", async () => {
-    const { bot, crm } = setup();
+    const { bot, crm } = await setup();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     crm.failWith("POST /workspaces/:ws/contacts", 500);
 
@@ -322,7 +322,7 @@ describe("chat_member join (handleJoin)", () => {
 });
 
 describe("chat_member leave (handleLeave)", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     clearOwnerCache();
     vi.spyOn(console, "log").mockImplementation(() => {});
   });
@@ -333,7 +333,7 @@ describe("chat_member leave (handleLeave)", () => {
   });
 
   it("updates an existing contact to the leave value", async () => {
-    const { bot, crm } = setup({ contacts: [existingIvan] });
+    const { bot, crm } = await setup({ contacts: [existingIvan] });
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "member", "left"));
 
@@ -347,7 +347,7 @@ describe("chat_member leave (handleLeave)", () => {
   });
 
   it("creates an unknown person with the leave value", async () => {
-    const { bot, crm } = setup();
+    const { bot, crm } = await setup();
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "member", "kicked"));
 
@@ -361,7 +361,7 @@ describe("chat_member leave (handleLeave)", () => {
   });
 
   it("leaves an existing contact untouched when no mapping is set", async () => {
-    const { bot, crm } = setup({ channel: channel(undefined), contacts: [existingIvan] });
+    const { bot, crm } = await setup({ channel: channel(undefined), contacts: [existingIvan] });
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "member", "left"));
 
@@ -369,7 +369,7 @@ describe("chat_member leave (handleLeave)", () => {
   });
 
   it("an admin leaving counts as a leave", async () => {
-    const { bot, crm } = setup({ contacts: [existingIvan] });
+    const { bot, crm } = await setup({ contacts: [existingIvan] });
 
     await bot.handleUpdate(chatMemberUpdate(CHANNEL_ID, ivan, "administrator", "left"));
 

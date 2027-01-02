@@ -45,7 +45,7 @@ export function registerChatMemberListener(
 
     const channelId = chat.id;
     const channelTitle = "title" in chat ? chat.title : `Chat ${channelId}`;
-    const channelConfig = config.getChannelConfig(channelId);
+    const channelConfig = await config.getChannelConfig(channelId);
     if (!channelConfig) return; // channel not tracked
 
     const user = new_chat_member.user;
